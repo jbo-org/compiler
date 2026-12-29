@@ -124,6 +124,11 @@ static int in_overload_exec;
 static Function functions[MAX_FUNCTIONS];
 static size_t nfunctions, calls, nlines;
 static char body_lines[MAX_CODE][1025];
+enum BodyBlock { BODY_NONE, BODY_IF, BODY_WHILE, BODY_FOR };
+static size_t body_end[MAX_CODE];
+static unsigned char body_eager_print[MAX_CODE];
+static struct { size_t line; enum BodyBlock kind; } pending_blocks[64];
+static size_t pending_block_depth;
 static Function *pending;
 
 int in_function(void) { return pending != NULL || pending_op != NULL; }
@@ -328,6 +333,52 @@ static void next(Parser *p) {
     p->token.op = NAME;
 }
 
+/* Legacy numeric values use doubles. Preserve native pointer bits rather
+ * than round-tripping FFI handles through that representation. */
+static int value_ffi_handle(Value value, void **out) {
+    if (value.kind == TY_PTR || (value.kind == TY_U64 && value.from_c)) {
+        *out = value.ptr;
+        return 1;
+    }
+    if (value.kind == TY_U64 && isfinite(value.n) && value.n >= 0 &&
+        value.n <= 9007199254740991.0 && value.n <= (double)UINTPTR_MAX &&
+        trunc(value.n) == value.n) {
+        *out = (void *)(uintptr_t)value.n;
+        return 1;
+    }
+    return 0;
+}
+
+static const char *cast_typed_value(int kind, Value *value) {
+    if (kind == TY_PTR) {
+        void *ptr;
+        if (!value_ffi_handle(*value, &ptr)) return "expected pointer argument or u64 handle";
+        *value = ptr_val(ptr);
+        return NULL;
+    }
+    if (kind == TY_STR) {
+        if (value->kind == TY_STR) return NULL;
+        if (value->kind >= TY_STRUCT_BASE && value->str) {
+            *value = str_val(value->str, value->from_c);
+            return NULL;
+        }
+        return "expected string value";
+    }
+    if (kind == TY_U64 && (value->kind == TY_PTR ||
+                          (value->kind == TY_U64 && value->from_c))) {
+        value->kind = TY_U64;
+        value->n = (double)(uintptr_t)value->ptr;
+        value->boolean = 0;
+        return NULL;
+    }
+    if (value->kind == TY_PTR || value->kind == TY_STR)
+        return "type mismatch: cannot assign pointer or string to numeric type";
+    double cast = 0;
+    const char *err = type_check_and_cast(kind, value->n, value->boolean, &cast);
+    if (!err) *value = typed_val(cast, kind);
+    return err;
+}
+
 static Binding *find_name(Parser *p, const char *name) {
     for (size_t i = nbindings; i > p->base; --i)
         if (!strcmp(bindings[i-1].name,name)) return &bindings[i-1];
@@ -346,10 +397,8 @@ static void store(Parser *p, const char *name, Value value) {
         b->fixed_type = 0;
     }
     if (b->fixed_type) {
-        double cast = 0;
-        const char *err = type_check_and_cast(b->value.kind, value.n, value.boolean, &cast);
+        const char *err = cast_typed_value(b->fixed_type - 1, &value);
         if (err) { fail(p, err); return; }
-        value = typed_val(cast, b->value.kind);
     }
     b->value = value;
 }
@@ -993,6 +1042,177 @@ static Value parse_array_ctor(Parser *p, int active, int depth) {
     return v;
 }
 
+/* Conditions inside a function must use the function's Parser and local
+ * frame, not eval_cond(), which only sees the top-level environment. */
+static enum BodyBlock body_header(const char *line) {
+    if (!strncmp(line, "ganai", 5) && (!line[5] || isspace((unsigned char)line[5])))
+        return BODY_IF;
+    if (!strncmp(line, "cabna", 5) && (!line[5] || isspace((unsigned char)line[5])))
+        return BODY_WHILE;
+    if (!strncmp(line, "ro ", 3)) return BODY_FOR;
+    return BODY_NONE;
+}
+
+static enum BodyBlock body_closer(const char *line) {
+    if (!strcmp(line, "fanmo ganai")) return BODY_IF;
+    if (!strcmp(line, "fanmo cabna")) return BODY_WHILE;
+    if (!strcmp(line, "fanmo ro")) return BODY_FOR;
+    return BODY_NONE;
+}
+
+static const char *body_condition(const char *line, enum BodyBlock kind, char *buf) {
+    const char *suffix = kind == BODY_IF ? " gi" : " gasnu";
+    size_t len = strlen(line), suffix_len = strlen(suffix);
+    if (len < 6 + suffix_len || strcmp(line + len - suffix_len, suffix))
+        return kind == BODY_IF ? "expected gi after ganai condition" : "expected gasnu after cabna condition";
+    const char *start = line + 5, *end = line + len - suffix_len;
+    while (start < end && isspace((unsigned char)*start)) ++start;
+    while (end > start && isspace((unsigned char)end[-1])) --end;
+    if (end == start) return "missing function control-flow condition";
+    size_t n = (size_t)(end - start);
+    memcpy(buf, start, n);
+    buf[n] = 0;
+    return NULL;
+}
+
+static int function_condition(Parser *body, const char *line, enum BodyBlock kind, int depth) {
+    char condition[1025];
+    body->error = body_condition(line, kind, condition);
+    if (body->error) return 0;
+    body->cursor = condition;
+    next(body);
+    int assignment;
+    Value value = parse(body, 1, 1, depth + 1, &assignment);
+    if (!body->error && body->token.op != END) body->error = "unexpected token in function condition";
+    if (!body->error && assignment) body->error = "assignment not allowed in function condition";
+    return !body->error && truthy(value.n);
+}
+
+typedef struct {
+    Value value;
+    int returned, is_method;
+    size_t iterations, nlocal;
+    char local_insts[16][64];
+} FunctionExec;
+
+/* Execute a matched range in the same frame. A return or evaluation error
+ * propagates through every enclosing conditional/loop without executing
+ * subsequent statements. Block boundaries have already been matched when
+ * the definition was parsed, including code that is never executed. */
+static void execute_function_range(Function *f, Parser *body, size_t start, size_t end,
+                                   int depth, FunctionExec *exec) {
+    for (size_t i = start; i < end && !body->error && !exec->returned; ++i) {
+        const char *line = body_lines[i];
+        enum BodyBlock kind = body_header(line);
+        if (kind == BODY_IF || kind == BODY_WHILE) {
+            size_t close = body_end[i];
+            if (close <= i || close >= end) { body->error = "invalid function control-flow block"; break; }
+            while (function_condition(body, line, kind, depth)) {
+                if (kind == BODY_WHILE && !no_loop_limit && ++exec->iterations > 100000) {
+                    body->error = "loop iteration limit exceeded"; break;
+                }
+                execute_function_range(f, body, i + 1, close, depth, exec);
+                if (kind == BODY_IF || body->error || exec->returned) break;
+            }
+            i = close;
+            continue;
+        }
+        if (kind == BODY_FOR) {
+            const char *vi = strstr(line, " vi "), *gn = strstr(line, " gasnu");
+            if (!vi || !gn || vi >= gn) { body->error = "expected ro <element> vi <array> gasnu"; break; }
+            size_t elen = (size_t)(vi - (line + 3)), alen = (size_t)(gn - (vi + 4));
+            char elem_raw[128], elem_k[64], arr_expr[256];
+            if (elen >= sizeof elem_raw || alen >= sizeof arr_expr) {
+                body->error = "for-in expression too long"; break;
+            }
+            memcpy(elem_raw, line + 3, elen); elem_raw[elen] = 0;
+            memcpy(arr_expr, vi + 4, alen); arr_expr[alen] = 0;
+            body->cursor = elem_raw;
+            next(body);
+            if (body->token.op == DOTTED) param_key(body->dotted, elem_k, sizeof elem_k);
+            else if (body->token.op == NAME) snprintf(elem_k, sizeof elem_k, "%s", body->name);
+            else { body->error = "expected element name in for-in loop"; break; }
+            body->cursor = arr_expr;
+            next(body);
+            int assignment;
+            Value av = parse(body, 1, 1, depth + 1, &assignment);
+            if (body->error) break;
+            if (av.kind < TY_ARRAY_BASE) { body->error = "for-in requires an array iterable"; break; }
+            size_t close = body_end[i];
+            if (close <= i || close >= end) { body->error = "invalid function for-in block"; break; }
+            size_t arr_n = array_get_len(av.inst);
+            for (size_t j = 0; j < arr_n && !body->error && !exec->returned; ++j) {
+                double num = 0;
+                int ek = TY_F64;
+                array_get_elem_num(av.inst, j, &num, &ek);
+                store(body, elem_k, typed_val(num, ek));
+                execute_function_range(f, body, i + 1, close, depth, exec);
+            }
+            i = close;
+            continue;
+        }
+        if (body_closer(line) != BODY_NONE) { body->error = "unmatched function control-flow terminator"; break; }
+        int is_ret = !strncmp(line, "xruti", 5) && (!line[5] || isspace((unsigned char)line[5]));
+        if (is_ret) {
+            exec->returned = 1;
+            if (f->ret_type == TY_VOID) break;
+            const char *expr = line + 5;
+            while (isspace((unsigned char)*expr)) ++expr;
+            body->cursor = expr;
+            next(body);
+            if (f->ret_type >= TY_ARRAY_BASE && !strncmp(expr, "cnino ", 6) && !exec->is_method) {
+                exec->value = parse_array_ctor(body, 1, depth + 1);
+                break;
+            }
+            int assignment;
+            exec->value = parse(body, 1, 1, depth + 1, &assignment);
+            if (!body->error && f->ret_type < TY_STRUCT_BASE)
+                body->error = cast_typed_value(f->ret_type, &exec->value);
+            else if (!body->error && exec->is_method && exec->value.kind != f->ret_type)
+                body->error = "method return type mismatch";
+            break;
+        }
+        if (!strncmp(line, "cusku", 5) && (!line[5] || isspace((unsigned char)line[5]))) {
+            if (body_eager_print[i]) continue;
+            body->cursor = line + 5;
+            next(body);
+            int assignment;
+            Value text = parse(body, 1, 1, depth + 1, &assignment);
+            if (body->error) break;
+            if (body->token.op != END || assignment ||
+                !(text.kind == TY_STR || (text.kind >= TY_STRUCT_BASE && text.str)) || !text.str) {
+                body->error = "cusku/print requires a string"; break;
+            }
+            if (strlen(text.str) >= sizeof messages[0]) {
+                body->error = "quoted text exceeds 127 characters"; break;
+            }
+            if (!reserve_instruction()) { body->error = "instruction storage exhausted"; break; }
+            strcpy(messages[count], text.str);
+            code[count++] = (Instruction){PRINT, 0, 0, 0};
+            continue;
+        }
+        if (exec->is_method && struct_is_stmt(line)) {
+            if (!strncmp(line, "cnino ", 6) && exec->nlocal < 16) {
+                const char *sp = line + strlen(line);
+                while (sp > line && isspace((unsigned char)sp[-1])) --sp;
+                const char *st = sp;
+                while (st > line && !isspace((unsigned char)st[-1])) --st;
+                size_t len = (size_t)(sp - st);
+                if (len && len < 64) {
+                    memcpy(exec->local_insts[exec->nlocal], st, len);
+                    exec->local_insts[exec->nlocal++][len] = 0;
+                }
+            }
+            body->error = struct_stmt(line, body->level);
+            continue;
+        }
+        body->cursor = line;
+        next(body);
+        int assignment;
+        parse(body, 1, 1, depth + 1, &assignment);
+    }
+}
+
 static Value call_function(Parser *p, int active, int depth, int verbal) {
     char pkey[64];
     param_key(p->dotted, pkey, sizeof pkey);
@@ -1059,113 +1279,18 @@ static Value call_function(Parser *p, int active, int depth, int verbal) {
                 return fail(p, "callback function arity mismatch");
             }
         } else if (f->param_types[i] >= 0 && f->param_types[i] < TY_STRUCT_BASE) {
-            double cast = 0;
-            const char *err = type_check_and_cast(f->param_types[i], args[i].n, args[i].boolean, &cast);
+            const char *err = cast_typed_value(f->param_types[i], &args[i]);
             if (err) { nbindings = body.base; return fail(p, err); }
-            args[i] = typed_val(cast, f->param_types[i]);
         }
         store(&body,f->params[i],args[i]);
     }
-    Value value = number(0);
-    int returned = 0;
-    for (size_t i = 0; i < f->lines && !body.error; ++i) {
-        const char *line = body_lines[f->start+i];
-        int is_ret = !strncmp(line, "xruti", 5) && (!line[5] || isspace((unsigned char)line[5]));
-        if (!is_ret && !strncmp(line, "ro ", 3)) {
-            /* For-each loop inside function body: ro <elem> vi <arr> gasnu ... fanmo ro */
-            const char *vi = strstr(line, " vi ");
-            const char *gn = strstr(line, " gasnu");
-            if (vi && gn && vi < gn) {
-                size_t elen = (size_t)(vi - (line + 3));
-                char elem_raw[128], elem_k[64], arr_expr[256];
-                if (elen >= sizeof elem_raw) { body.error = "loop element name too long"; break; }
-                memcpy(elem_raw, line + 3, elen); elem_raw[elen] = 0;
-                while (elen && isspace((unsigned char)elem_raw[elen - 1])) elem_raw[--elen] = 0;
-                size_t alen = (size_t)(gn - (vi + 4));
-                if (alen >= sizeof arr_expr) { body.error = "loop iterable expression too long"; break; }
-                memcpy(arr_expr, vi + 4, alen); arr_expr[alen] = 0;
-                body.cursor = elem_raw;
-                next(&body);
-                if (body.token.op == DOTTED) param_key(body.dotted, elem_k, sizeof elem_k);
-                else if (body.token.op == NAME) snprintf(elem_k, sizeof elem_k, "%s", body.name);
-                else { body.error = "expected element name in for-in loop"; break; }
-                body.cursor = arr_expr;
-                next(&body);
-                int assign_tmp;
-                Value av = parse(&body, 1, 1, depth + 1, &assign_tmp);
-                if (body.error) break;
-                if (av.kind < TY_ARRAY_BASE) { body.error = "for-in requires an array iterable"; break; }
-                size_t start_j = i + 1;
-                size_t end_j = start_j;
-                int nest = 0;
-                while (end_j < f->lines) {
-                    const char *bl = body_lines[f->start + end_j];
-                    if (!strncmp(bl, "ro ", 3)) ++nest;
-                    else if (!strcmp(bl, "fanmo ro")) {
-                        if (!nest) break;
-                        --nest;
-                    }
-                    ++end_j;
-                }
-                if (end_j >= f->lines) { body.error = "missing fanmo ro in function body"; break; }
-                size_t arr_n = array_get_len(av.inst);
-                for (size_t idx = 0; idx < arr_n && !body.error; ++idx) {
-                    double enumv = 0;
-                    int ek = TY_F64;
-                    array_get_elem_num(av.inst, idx, &enumv, &ek);
-                    Value ev = typed_val(enumv, ek);
-                    store(&body, elem_k, ev);
-                    for (size_t j = start_j; j < end_j && !body.error; ++j) {
-                        body.cursor = body_lines[f->start + j];
-                        next(&body);
-                        int assign2;
-                        parse(&body, 1, 1, depth + 1, &assign2);
-                    }
-                }
-                i = end_j;
-                continue;
-            }
-        }
-        if (is_ret) {
-            if (f->ret_type == TY_VOID) {
-                returned = 1;
-                break;
-            }
-            const char *rexpr = line + 5;
-            while (isspace((unsigned char)*rexpr)) ++rexpr;
-            if (f->ret_type >= TY_ARRAY_BASE && !strncmp(rexpr, "cnino ", 6)) {
-                body.cursor = rexpr;
-                next(&body);
-                value = parse_array_ctor(&body, 1, depth + 1);
-                if (body.error) break;
-                returned = 1;
-                break;
-            }
-            body.cursor = rexpr;
-            next(&body);
-            int assignment;
-            value = parse(&body,1,1,depth+1,&assignment);
-            if (!body.error && f->ret_type == TY_PTR) {
-                if (value.kind != TY_PTR) body.error = "expected pointer return value";
-            } else if (!body.error && f->ret_type < TY_STRUCT_BASE) {
-                double cast = 0;
-                const char *err = type_check_and_cast(f->ret_type, value.n, value.boolean, &cast);
-                if (err) body.error = err;
-                else value = typed_val(cast, f->ret_type);
-            }
-            returned = 1;
-            break;
-        }
-        body.cursor = line;
-        next(&body);
-        int assignment;
-        parse(&body,1,1,depth+1,&assignment);
-    }
+    FunctionExec exec = {.value = number(0)};
+    execute_function_range(f, &body, f->start, f->start + f->lines, depth, &exec);
     nbindings = body.base;
     if (body.error) return fail(p,body.error);
-    if (f->ret_type != TY_VOID && !returned)
+    if (f->ret_type != TY_VOID && !exec.returned)
         return fail(p,"function exited without xruti return statement");
-    return f->ret_type == TY_VOID ? typed_val(0, TY_VOID) : value;
+    return f->ret_type == TY_VOID ? typed_val(0, TY_VOID) : exec.value;
 }
 
 static Value call_method(Parser *p, int active, int depth) {
@@ -1314,68 +1439,24 @@ static Value call_method(Parser *p, int active, int depth) {
     Parser body = {.level=f->level+1, .base=nbindings,
                    .visible=f->visible, .function_limit=nfunctions};
     if (!aliased_sevzi) store(&body, "sevzi", recv);
-    for (size_t i = 0; i < n; ++i) store(&body, f->params[i], args[i]);
-
-    char local_insts[16][64];
-    size_t nlocal = 0;
-    Value value = number(0);
-    int returned = 0;
-    for (size_t i = 0; i < f->lines && !body.error; ++i) {
-        const char *line = body_lines[f->start + i];
-        int is_ret = !strncmp(line, "xruti", 5) && (!line[5] || isspace((unsigned char)line[5]));
-        if (is_ret) {
-            if (f->ret_type == TY_VOID) {
-                returned = 1;
-                break;
-            }
-            body.cursor = line + 5;
-            next(&body);
-            int assignment;
-            value = parse(&body, 1, 1, depth + 1, &assignment);
-            if (!body.error) {
-                if (f->ret_type == TY_PTR || f->ret_type >= TY_STRUCT_BASE) {
-                    if (value.kind != f->ret_type)
-                        body.error = "method return type mismatch";
-                } else {
-                    double cast = 0;
-                    const char *err = type_check_and_cast(f->ret_type, value.n, value.boolean, &cast);
-                    if (err) body.error = err;
-                    else value = typed_val(cast, f->ret_type);
-                }
-            }
-            returned = 1;
-            break;
+    for (size_t i = 0; i < n; ++i) {
+        int kind = f->param_types[i];
+        if (kind == TY_PTR || kind == TY_STR || kind == TY_U64) {
+            const char *err = cast_typed_value(kind, &args[i]);
+            if (err) { body.error = err; break; }
         }
-        if (struct_is_stmt(line)) {
-            if (!strncmp(line, "cnino ", 6) && nlocal < 16) {
-                const char *sp = line + strlen(line);
-                while (sp > line && isspace((unsigned char)sp[-1])) --sp;
-                const char *st = sp;
-                while (st > line && !isspace((unsigned char)st[-1])) --st;
-                size_t len = (size_t)(sp - st);
-                if (len && len < 64) {
-                    memcpy(local_insts[nlocal], st, len);
-                    local_insts[nlocal][len] = 0;
-                    ++nlocal;
-                }
-            }
-            const char *err = struct_stmt(line, body.level);
-            if (err) body.error = err;
-            continue;
-        }
-        body.cursor = line;
-        next(&body);
-        int assignment;
-        parse(&body, 1, 1, depth + 1, &assignment);
+        store(&body, f->params[i], args[i]);
     }
 
-    for (size_t k = 0; k < nlocal; ++k) struct_drop_inst(local_insts[k]);
+    FunctionExec exec = {.value = number(0), .is_method = 1};
+    execute_function_range(f, &body, f->start, f->start + f->lines, depth, &exec);
+    for (size_t k = 0; k < exec.nlocal; ++k) struct_drop_inst(exec.local_insts[k]);
     if (aliased_sevzi) struct_unbind_alias("sevzi");
     nbindings = body.base;
     if (body.error) return fail(p, body.error);
-    if (f->ret_type != TY_VOID && !returned)
+    if (f->ret_type != TY_VOID && !exec.returned)
         return fail(p, "method exited without xruti return statement");
-    return f->ret_type == TY_VOID ? typed_val(0, TY_VOID) : value;
+    return f->ret_type == TY_VOID ? typed_val(0, TY_VOID) : exec.value;
 }
 
 static int parse_ret_type(const char *w) {
@@ -1595,7 +1676,7 @@ static const char *parse_param_type(Parser *p, Function *f) {
     }
     int pt = -1;
     if (p->token.op == DOTTED) pt = parse_any_type(p->dotted);
-    else if (p->token.op == NAME) pt = type_parse(p->name);
+    else if (p->token.op == NAME) pt = parse_ret_type(p->name);
     else if (p->token.op == TRUE_LIT && p->token.text && !strcmp(p->token.text, "jetnu")) pt = TY_BOOL;
     if (pt < 0 || pt == TY_VOID) return "invalid parameter type after du/is";
     f->param_types[f->arity] = pt;
@@ -1739,7 +1820,38 @@ static const char *define_function(Parser *p) {
     f->start = nlines;
     f->lines = 0;
     pending = f;
+    pending_block_depth = 0;
     ++nfunctions;
+    return NULL;
+}
+
+/* Retain legacy blockless print-only programs, such as the documented
+ * English .main example. A function with control flow must defer every
+ * output statement until execution, even ones outside the blocks. */
+static const char *finish_legacy_body_prints(Function *f) {
+    if (f->owner_type >= 0 || f->ret_type >= TY_ARRAY_BASE) return NULL;
+    for (size_t i = 0; i < f->arity; ++i)
+        if (f->param_types[i] == TY_FUNC_BASE || f->param_types[i] == TY_STR ||
+            f->param_types[i] == TY_PTR) return NULL;
+    for (size_t i = f->start; i < f->start + f->lines; ++i)
+        if (body_header(body_lines[i]) != BODY_NONE) return NULL;
+    for (size_t i = f->start; i < f->start + f->lines; ++i) {
+        const char *line = body_lines[i];
+        if (strncmp(line, "cusku", 5) || (line[5] && !isspace((unsigned char)line[5]))) continue;
+        const char *q = line + 5;
+        while (isspace((unsigned char)*q)) ++q;
+        size_t ql = strlen(q);
+        if (ql >= 2 && q[0] == '"' && q[ql - 1] == '"') {
+            if (!reserve_instruction()) return "instruction storage exhausted";
+            ffi_unescape_str(q + 1, ql - 2, messages[count], sizeof messages[0]);
+        } else if (struct_is_lerfu(q)) {
+            if (!reserve_instruction()) return "instruction storage exhausted";
+            if (!struct_get_lerfu_str(q, messages[count], sizeof messages[0]))
+                return "failed to read .lerfu string";
+        } else continue; /* local/parameter strings are evaluated at call time */
+        code[count++] = (Instruction){PRINT, 0, 0, 0};
+        body_eager_print[i] = 1;
+    }
     return NULL;
 }
 
@@ -1752,8 +1864,11 @@ const char *function_line(const char *line) {
     }
     if (!strcmp(line,"fanmo fancu")) {
         if (!pending) return "unmatched fanmo fancu";
+        if (pending_block_depth) return "unclosed control-flow block in function body";
         if (pending->ret_type != TY_VOID && !pending->has_return)
             return "function with return type requires an xruti return statement";
+        const char *err = finish_legacy_body_prints(pending);
+        if (err) return err;
         pending = NULL;
         return NULL;
     }
@@ -1768,6 +1883,28 @@ const char *function_line(const char *line) {
         }
         strcpy(body_lines[nlines++], line);
         ++pending_op->lines;
+        return NULL;
+    }
+    enum BodyBlock header = body_header(line), closer = body_closer(line);
+    if (header != BODY_NONE || closer != BODY_NONE) {
+        if (header != BODY_NONE) {
+            if (pending_block_depth == sizeof pending_blocks / sizeof pending_blocks[0])
+                return "function control-flow nesting depth exceeds 64";
+            if (header != BODY_FOR) {
+                char condition[1025];
+                const char *err = body_condition(line, header, condition);
+                if (err) return err;
+            }
+            pending_blocks[pending_block_depth].line = nlines;
+            pending_blocks[pending_block_depth++].kind = header;
+        } else {
+            if (!pending_block_depth || pending_blocks[pending_block_depth - 1].kind != closer)
+                return "mismatched function control-flow terminator";
+            size_t open = pending_blocks[--pending_block_depth].line;
+            body_end[open] = nlines;
+        }
+        strcpy(body_lines[nlines++], line);
+        ++pending->lines;
         return NULL;
     }
     int has_cb_param = 0;
@@ -1816,25 +1953,10 @@ const char *function_line(const char *line) {
     if (!is_ret && !strncmp(line, "cusku", 5) && (!line[5] || isspace((unsigned char)line[5]))) {
         const char *q = line + 5;
         while (isspace((unsigned char)*q)) ++q;
-        size_t ql = strlen(q);
-        if (ql >= 2 && q[0] == '"' && q[ql - 1] == '"') {
-            if (!reserve_instruction()) return "instruction storage exhausted";
-            ffi_unescape_str(q + 1, ql - 2, messages[count], sizeof messages[0]);
-            code[count++] = (Instruction){PRINT, 0, 0, 0};
-            strcpy(body_lines[nlines++], line);
-            ++pending->lines;
-            return NULL;
-        }
-        if (struct_is_lerfu(q)) {
-            if (!reserve_instruction()) return "instruction storage exhausted";
-            if (!struct_get_lerfu_str(q, messages[count], sizeof messages[0]))
-                return "failed to read .lerfu string";
-            code[count++] = (Instruction){PRINT, 0, 0, 0};
-            strcpy(body_lines[nlines++], line);
-            ++pending->lines;
-            return NULL;
-        }
-        return "cusku/print requires a quoted string (\"...\") or a .lerfu string variable";
+        if (!*q) return "cusku/print requires a string";
+        strcpy(body_lines[nlines++], line);
+        ++pending->lines;
+        return NULL;
     }
     Parser p = {.cursor=line,.function_limit=nfunctions};
     next(&p);
@@ -1881,7 +2003,8 @@ static Value jbo_to_parser_val(const JboValue *jv) {
 }
 
 static JboValue parser_to_jbo_val(const Value *v) {
-    if (v->kind == TY_PTR)  return jbo_val_c_ptr(v->ptr);
+    if (v->kind == TY_PTR) return jbo_val_c_ptr(v->ptr);
+    if (v->kind == TY_U64 && v->from_c) return jbo_val_u64((uint64_t)(uintptr_t)v->ptr);
     if (v->kind == TY_STR || (v->kind >= TY_STRUCT_BASE && v->str))
         return jbo_val_str(v->str);
     if (v->kind == TY_BOOL) return jbo_val_bool(v->n != 0);
@@ -1944,8 +2067,10 @@ static Value call_ffi_or_helper(Parser *p, const char *fname, int active, int de
         return ptr_val(buf);
     }
     if (!strcmp(fname, "ffi_free")) {
-        if (n != 1 || args[0].kind != TY_PTR) return fail(p, "ffi_free expects 1 pointer argument");
-        ffi_free_buffer(args[0].ptr);
+        void *ptr;
+        if (n != 1 || !(args[0].kind == TY_PTR || (args[0].kind == TY_U64 && args[0].from_c)) ||
+            !value_ffi_handle(args[0], &ptr)) return fail(p, "ffi_free expects 1 pointer argument");
+        ffi_free_buffer(ptr);
         return typed_val(0, TY_VOID);
     }
     if (!strcmp(fname, "ffi_read_u8") || !strcmp(fname, "ffi_write_u8")) {
@@ -1987,15 +2112,28 @@ static Value call_ffi_or_helper(Parser *p, const char *fname, int active, int de
         return typed_val(ffi_write_str(args[0].ptr, offset, s), TY_I32);
     }
     if (!strcmp(fname, "ffi_write_i32")) {
-        if (n != 3 || args[0].kind != TY_PTR) return fail(p, "ffi_write_i32 expects (ptr, byte_offset, val)");
-        if (!ffi_write_i32(args[0].ptr, (size_t)args[1].n, (int32_t)args[2].n))
+        void *ptr;
+        if (n != 3 || !value_ffi_handle(args[0], &ptr) ||
+            !type_is_numeric(args[1].kind) || !(args[1].n >= 0 && args[1].n < (double)SIZE_MAX) ||
+            trunc(args[1].n) != args[1].n ||
+            !type_is_numeric(args[2].kind) || !(args[2].n >= INT32_MIN && args[2].n <= UINT32_MAX) ||
+            trunc(args[2].n) != args[2].n)
+            return fail(p, "ffi_write_i32 expects (ptr or u64 handle, non-negative byte_offset, i32 val)");
+        int32_t value = args[2].n > INT32_MAX
+            ? (int32_t)(args[2].n - 4294967296.0)
+            : (int32_t)args[2].n;
+        if (!ffi_write_i32(ptr, (size_t)args[1].n, value))
             return fail(p, "ffi_write_i32 failed (null buffer)");
         return typed_val(0, TY_VOID);
     }
     if (!strcmp(fname, "ffi_read_i32")) {
-        if (n != 2 || args[0].kind != TY_PTR) return fail(p, "ffi_read_i32 expects (ptr, byte_offset)");
+        void *ptr;
+        if (n != 2 || !value_ffi_handle(args[0], &ptr) ||
+            !type_is_numeric(args[1].kind) || !(args[1].n >= 0 && args[1].n < (double)SIZE_MAX) ||
+            trunc(args[1].n) != args[1].n)
+            return fail(p, "ffi_read_i32 expects (ptr or u64 handle, non-negative byte_offset)");
         int32_t out = 0;
-        if (!ffi_read_i32(args[0].ptr, (size_t)args[1].n, &out))
+        if (!ffi_read_i32(ptr, (size_t)args[1].n, &out))
             return fail(p, "ffi_read_i32 failed (null buffer)");
         return typed_val((double)out, TY_I32);
     }
@@ -2345,7 +2483,7 @@ const char *compile_math(const char *line, size_t depth) {
         if (tl > 0 && tl < 32 && isspace((unsigned char)s[tl])) {
             char tbuf[32];
             memcpy(tbuf, s, tl); tbuf[tl] = 0;
-            int kind = type_parse(tbuf);
+            int kind = parse_ret_type(tbuf);
             if (kind >= 0 && kind != TY_VOID && kind != TY_STR) {
                 const char *np = s + tl;
                 while (isspace((unsigned char)*np)) ++np;
@@ -2363,13 +2501,11 @@ const char *compile_math(const char *line, size_t depth) {
                         Value v = parse(&vp, 1, 1, 1, &assign2);
                         if (vp.error) return vp.error;
                         if (vp.token.op != END) return "unexpected token after typed initializer";
-                        double cast = 0;
-                        const char *err = type_check_and_cast(kind, v.n, v.boolean, &cast);
+                        const char *err = cast_typed_value(kind, &v);
                         if (err) return err;
-                        Value tv = typed_val(cast, kind);
-                        store(&vp, vname, tv);
+                        store(&vp, vname, v);
                         Binding *b = find_name(&vp, vname);
-                        if (b) { b->fixed_type = 1; b->value = tv; }
+                        if (b) { b->fixed_type = kind + 1; b->value = v; }
                         return vp.error;
                     }
                 }

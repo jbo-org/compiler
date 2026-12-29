@@ -16,7 +16,7 @@ int type_parse(const char *w) {
     if (!strcmp(w, "f32") || !strcmp(w, "float")) return TY_F32;
     if (!strcmp(w, "f64") || !strcmp(w, "double") || !strcmp(w, "namcu") || !strcmp(w, "number") || !strcmp(w, "numbers")) return TY_F64;
     if (!strcmp(w, "jetnu") || !strcmp(w, "bool") || !strcmp(w, "bools") || !strcmp(w, "boolean") || !strcmp(w, "booleans")) return TY_BOOL;
-    if (!strcmp(w, "lerfu") || !strcmp(w, "string") || !strcmp(w, "strings") || !strcmp(w, "text")) return TY_STR;
+    if (!strcmp(w, "lerfu") || !strcmp(w, "str") || !strcmp(w, "string") || !strcmp(w, "strings") || !strcmp(w, "text")) return TY_STR;
     if (!strcmp(w, "noda") || !strcmp(w, "void") || !strcmp(w, "none")) return TY_VOID;
     if (!strcmp(w, "kampu") || !strcmp(w, "any")) return TY_ANY;
     if (!strcmp(w, "klesi") || !strcmp(w, "type")) return TY_TYPE;
