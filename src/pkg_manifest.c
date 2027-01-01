@@ -24,6 +24,7 @@
 #define pclose _pclose
 #endif
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -692,10 +693,10 @@ int jbo_pkg_cache_dir(char *out, size_t cap) {
     }
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        snprintf(out, cap, "%s/.cache/jbocc/pkg", home);
+        snprintf(out, cap, "%s/.cache/jbo/pkg", home);
         return 1;
     }
-    snprintf(out, cap, ".jbocc-pkg-cache");
+    snprintf(out, cap, ".jbo-pkg-cache");
     return 1;
 }
 
@@ -801,32 +802,132 @@ int jbo_pkg_write_lock(const char *lock_path, const JboPkgManifest *m) {
     return 1;
 }
 
-int jbo_pkg_cmd_init(const char *dir) {
-    char path[768];
-    snprintf(path, sizeof path, "%s/jbo.package.json", dir ? dir : ".");
+static int make_directory(const char *path) {
+#ifdef _WIN32
+    if (_mkdir(path) == 0) return 1;
+#else
+    if (mkdir(path, 0777) == 0) return 1;
+#endif
     struct stat st;
-    if (stat(path, &st) == 0) {
-        fprintf(stderr, "Error: %s already exists\n", path);
+    return errno == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int ensure_directories(const char *path) {
+    char copy[768];
+    size_t len = strlen(path);
+    if (!len || len >= sizeof copy) return 0;
+    memcpy(copy, path, len + 1);
+    for (size_t i = 0; i <= len; ++i) {
+#ifdef _WIN32
+        int separator = copy[i] == '/' || copy[i] == '\\';
+#else
+        int separator = copy[i] == '/';
+#endif
+        if (!separator && copy[i]) continue;
+        if (i == 0 || (i == 2 && copy[1] == ':')) continue;
+        char saved = copy[i];
+        copy[i] = 0;
+        if (copy[0] && !make_directory(copy)) return 0;
+        copy[i] = saved;
+    }
+    return 1;
+}
+
+static void project_slug(const char *dir, char out[64]) {
+    const char *base = dir;
+    for (const char *p = dir; *p; ++p) {
+#ifdef _WIN32
+        if (*p == '/' || *p == '\\') base = p + 1;
+#else
+        if (*p == '/') base = p + 1;
+#endif
+    }
+    size_t n = 0;
+    int hyphen = 1;
+    for (const unsigned char *p = (const unsigned char *)base; *p && n < 63; ++p) {
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+            (*p >= '0' && *p <= '9')) {
+            if (hyphen && n && out[n - 1] != '-') out[n++] = '-';
+            if (n == 63) break;
+            out[n++] = (char)(*p >= 'A' && *p <= 'Z' ? *p + ('a' - 'A') : *p);
+            hyphen = 0;
+        } else {
+            hyphen = 1;
+        }
+    }
+    while (n && out[n - 1] == '-') --n;
+    if (!n) {
+        memcpy(out, "my-jbo-app", sizeof "my-jbo-app");
+        return;
+    }
+    out[n] = 0;
+}
+
+int jbo_pkg_cmd_init(const char *dir) {
+    const char *root = dir && dir[0] ? dir : ".";
+    char manifest[768], source_dir[768], source[768], name[64];
+    int n = snprintf(manifest, sizeof manifest, "%s/jbo.package.json", root);
+    if (n < 0 || (size_t)n >= sizeof manifest ||
+        (n = snprintf(source_dir, sizeof source_dir, "%s/src", root)) < 0 ||
+        (size_t)n >= sizeof source_dir ||
+        (n = snprintf(source, sizeof source, "%s/main.jbo", source_dir)) < 0 ||
+        (size_t)n >= sizeof source) {
+        fputs("Error: project path is too long\n", stderr);
         return 1;
     }
-    FILE *f = fopen(path, "w");
-    if (!f) { perror(path); return 1; }
-    fputs("{\n"
-          "  \"name\": \"my-jbo-app\",\n"
-          "  \"author\": \"you@example.com\",\n"
-          "  \"version\": \"0.1.0\",\n"
-          "  \"outputs\": [\n"
-          "    {\n"
-          "      \"name\": \"my-jbo-app\",\n"
-          "      \"type\": \"program\",\n"
-          "      \"sources\": [\"src/main.jbo\"],\n"
-          "      \"c_libs\": [],\n"
-          "      \"jbo_deps\": []\n"
-          "    }\n"
-          "  ]\n"
-          "}\n", f);
-    fclose(f);
-    printf("Initialized %s\n", path);
+    struct stat st;
+    if ((stat(root, &st) == 0 && !S_ISDIR(st.st_mode)) ||
+        !ensure_directories(root)) {
+        fprintf(stderr, "Error: cannot create project directory '%s'\n", root);
+        return 1;
+    }
+    if (stat(manifest, &st) == 0 || stat(source, &st) == 0) {
+        fprintf(stderr, "Error: project files already exist in '%s'\n", root);
+        return 1;
+    }
+    if (!ensure_directories(source_dir)) {
+        fprintf(stderr, "Error: cannot create source directory '%s'\n", source_dir);
+        return 1;
+    }
+
+    project_slug(root, name);
+    FILE *f = fopen(source, "wx");
+    if (!f) { perror(source); return 1; }
+    int source_ok = fputs("cusku \"Hello from jbo!\".\n", f) >= 0;
+    if (fclose(f) != 0) source_ok = 0;
+    if (!source_ok) {
+        remove(source);
+        fprintf(stderr, "Error: failed to write %s\n", source);
+        return 1;
+    }
+    f = fopen(manifest, "wx");
+    if (!f) {
+        perror(manifest);
+        remove(source);
+        return 1;
+    }
+    int manifest_ok = fprintf(f,
+        "{\n"
+        "  \"name\": \"%s\",\n"
+        "  \"author\": \"you@example.com\",\n"
+        "  \"version\": \"0.1.0\",\n"
+        "  \"outputs\": [\n"
+        "    {\n"
+        "      \"name\": \"%s\",\n"
+        "      \"type\": \"program\",\n"
+        "      \"sources\": [\"src/main.jbo\"]\n"
+        "    }\n"
+        "  ]\n"
+        "}\n", name, name) >= 0;
+    if (fclose(f) != 0) manifest_ok = 0;
+    if (!manifest_ok) {
+        remove(manifest);
+        remove(source);
+        fprintf(stderr, "Error: failed to write %s\n", manifest);
+        return 1;
+    }
+    printf("Initialized project '%s' in %s\n", name, root);
+    printf("Run it with: jbo run --manifest %s\n", manifest);
     return 0;
 }
 
@@ -875,8 +976,8 @@ int jbo_pkg_cmd_fetch(const char *manifest_path) {
 
 static int run_output(const JboPkgManifest *m, const JboPkgOutput *o,
                       int is_dependency, int allow_shell, int execute_after,
-                      const char *jbocc_exe) {
-    const char *exe = (jbocc_exe && jbocc_exe[0]) ? jbocc_exe : "jbocc";
+                      const char *jbo_exe) {
+    const char *exe = (jbo_exe && jbo_exe[0]) ? jbo_exe : "jbo";
     if (o->type == JBO_OUT_SHELL) {
         if (is_dependency && !allow_shell) {
             fprintf(stderr, "Error: refusing to run shell output '%s' from dependency '%s' without --allow-shell\n",
@@ -982,7 +1083,7 @@ static int run_output(const JboPkgManifest *m, const JboPkgOutput *o,
 }
 
 int jbo_pkg_cmd_build(const char *manifest_path, const char *target_name,
-                      int allow_shell, const char *jbocc_exe) {
+                      int allow_shell, const char *jbo_exe) {
     JboPkgManifest m;
     char err[256];
     if (!jbo_pkg_load_manifest(manifest_path, &m, err, sizeof err)) {
@@ -994,7 +1095,7 @@ int jbo_pkg_cmd_build(const char *manifest_path, const char *target_name,
         if (target_name && target_name[0] && strcmp(m.outputs[i].name, target_name) != 0)
             continue;
         matched = 1;
-        if (run_output(&m, &m.outputs[i], 0, allow_shell, 0, jbocc_exe) != 0)
+        if (run_output(&m, &m.outputs[i], 0, allow_shell, 0, jbo_exe) != 0)
             return 1;
     }
     if (!matched) {
@@ -1006,7 +1107,7 @@ int jbo_pkg_cmd_build(const char *manifest_path, const char *target_name,
 }
 
 int jbo_pkg_cmd_run(const char *manifest_path, const char *target_name,
-                    int allow_shell, const char *jbocc_exe) {
+                    int allow_shell, const char *jbo_exe) {
     JboPkgManifest m;
     char err[256];
     if (!jbo_pkg_load_manifest(manifest_path, &m, err, sizeof err)) {
@@ -1024,7 +1125,7 @@ int jbo_pkg_cmd_run(const char *manifest_path, const char *target_name,
         fprintf(stderr, "Error: output target '%s' not found\n", target_name ? target_name : "");
         return 1;
     }
-    return run_output(&m, sel, 0, allow_shell, 1, jbocc_exe);
+    return run_output(&m, sel, 0, allow_shell, 1, jbo_exe);
 }
 
 int jbo_pkg_is_require_stmt(const char *line) {

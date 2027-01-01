@@ -13,7 +13,7 @@
 
 #if defined(_WIN32)
 #define JBO_HAS_WIN32_THREADS 1
-#elif !defined(__EMSCRIPTEN__) && !defined(JBOCC_MCU)
+#elif !defined(__EMSCRIPTEN__) && !defined(JBO_MCU)
 #define JBO_HAS_PTHREADS 1
 #include <pthread.h>
 #endif

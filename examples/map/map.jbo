@@ -2,7 +2,7 @@
 # Both keys and values can be any type: string, number, or boolean.
 cnino mapti foo.
 
-cmima "name" pe foo = "jbocc".
+cmima "name" pe foo = "jbo".
 cmima 42 pe foo = "answer".
 cmima true pe foo = 100.
 cmima 1 pe foo = go'i.

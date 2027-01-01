@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef JBOCC_HAS_LIBCLANG
+#ifdef JBO_HAS_LIBCLANG
 #include <clang-c/Index.h>
 #endif
 
@@ -66,7 +66,27 @@ static void derive_pkg_name(const char *header_path, char *out, size_t cap) {
     out[n] = 0;
 }
 
-#ifdef JBOCC_HAS_LIBCLANG
+#ifdef JBO_HAS_LIBCLANG
+static int cx_supported_ffi_type(CXType type) {
+    CXType t = clang_getCanonicalType(type);
+    switch (t.kind) {
+    case CXType_Void: case CXType_Bool:
+    case CXType_Char_U: case CXType_UChar: case CXType_UShort:
+    case CXType_UInt: case CXType_ULong: case CXType_ULongLong:
+    case CXType_Char_S: case CXType_SChar: case CXType_Short:
+    case CXType_Int: case CXType_Long: case CXType_LongLong:
+    case CXType_Float: case CXType_Double: case CXType_LongDouble:
+    case CXType_Pointer: case CXType_ConstantArray: case CXType_IncompleteArray:
+    case CXType_Record: case CXType_Enum: case CXType_Vector: case CXType_Complex:
+        return clang_Type_getSizeOf(t) <= 8 || t.kind == CXType_Void ||
+               t.kind == CXType_Pointer || t.kind == CXType_ConstantArray ||
+               t.kind == CXType_IncompleteArray || t.kind == CXType_Record ||
+               t.kind == CXType_Vector || t.kind == CXType_Complex;
+    default:
+        return 0;
+    }
+}
+
 static int emit_c_fn_ptr_type(CXType atype, FILE *out) {
     CXType canon = clang_getCanonicalType(atype);
     if (canon.kind != CXType_Pointer) return 0;
@@ -324,6 +344,216 @@ static int parse_fallback_header(const char *header_path, FILE *out) {
 }
 #endif
 
+#ifdef JBO_HAS_LIBCLANG
+static const char *cx_ffi_type(CXType type) {
+    CXType t = clang_getCanonicalType(type);
+    switch (t.kind) {
+    case CXType_Void: return "void";
+    case CXType_Bool: return "bool";
+    case CXType_Float: case CXType_Half: return "f32";
+    case CXType_Double: case CXType_LongDouble: case CXType_Float128: return "f64";
+    case CXType_Pointer: {
+        CXType p = clang_getCanonicalType(clang_getPointeeType(t));
+        if (p.kind == CXType_Char_S || p.kind == CXType_Char_U ||
+            p.kind == CXType_SChar || p.kind == CXType_UChar)
+            return "str";
+        return "ptr";
+    }
+    case CXType_ConstantArray: case CXType_IncompleteArray: return "ptr";
+    case CXType_Record: case CXType_Vector: case CXType_Complex: return "ptr";
+    case CXType_Enum: return "i32";
+    default: break;
+    }
+    long size = clang_Type_getSizeOf(t);
+    if (size < 1) return "ptr";
+    int is_unsigned = t.kind == CXType_Char_U || t.kind == CXType_UChar ||
+        t.kind == CXType_UShort || t.kind == CXType_UInt ||
+        t.kind == CXType_ULong || t.kind == CXType_ULongLong ||
+        t.kind == CXType_UInt128;
+    if (is_unsigned) {
+        if (size == 1) return "u8";
+        if (size == 2) return "u16";
+        if (size <= 4) return "u32";
+        return "u64";
+    }
+    if (t.kind == CXType_Char_S || t.kind == CXType_SChar) return "i8";
+    if (size == 1) return "i8";
+    if (size == 2) return "i16";
+    if (size <= 4) return "i32";
+    return "i64";
+}
+
+typedef struct {
+    FILE *c_out;
+    FILE *jbo_out;
+    const char *alias;
+    size_t nfunctions;
+} CWrapContext;
+
+static void cx_type_text(CXType type, char *out, size_t cap) {
+    CXString spelling = clang_getTypeSpelling(type);
+    snprintf(out, cap, "%s", clang_getCString(spelling));
+    clang_disposeString(spelling);
+}
+
+static const char *cx_ffi_c_type(const char *kind) {
+    if (!strcmp(kind, "i8")) return "int8_t";
+    if (!strcmp(kind, "u8") || !strcmp(kind, "bool")) return "uint8_t";
+    if (!strcmp(kind, "i16")) return "int16_t";
+    if (!strcmp(kind, "u16")) return "uint16_t";
+    if (!strcmp(kind, "i32")) return "int32_t";
+    if (!strcmp(kind, "u32")) return "uint32_t";
+    if (!strcmp(kind, "i64")) return "int64_t";
+    if (!strcmp(kind, "u64")) return "uint64_t";
+    if (!strcmp(kind, "f32")) return "float";
+    if (!strcmp(kind, "f64")) return "double";
+    if (!strcmp(kind, "str")) return "const char *";
+    return "void *";
+}
+
+static enum CXChildVisitResult visit_wrap_decl(CXCursor cursor, CXCursor parent, CXClientData data) {
+    (void)parent;
+    CWrapContext *ctx = (CWrapContext *)data;
+    if (clang_getCursorKind(cursor) != CXCursor_FunctionDecl ||
+        !clang_Location_isFromMainFile(clang_getCursorLocation(cursor)))
+        return CXChildVisit_Continue;
+    CXString name_string = clang_getCursorSpelling(cursor);
+    const char *name = clang_getCString(name_string);
+    if (!name || !*name || clang_isFunctionTypeVariadic(clang_getCursorType(cursor))) {
+        if (name && *name) fprintf(ctx->jbo_out, "# skipped variadic function %s\n", name);
+        clang_disposeString(name_string);
+        return CXChildVisit_Continue;
+    }
+
+    CXType fn_type = clang_getCursorType(cursor);
+    CXType result_type = clang_getResultType(fn_type);
+    if (!cx_supported_ffi_type(result_type)) {
+        fprintf(ctx->jbo_out, "# skipped function %s with unsupported return type\n", name);
+        clang_disposeString(name_string);
+        return CXChildVisit_Continue;
+    }
+    const char *result_kind = cx_ffi_type(result_type);
+    CXType canonical_result = clang_getCanonicalType(result_type);
+    int result_record = canonical_result.kind == CXType_Record ||
+                        canonical_result.kind == CXType_Vector ||
+                        canonical_result.kind == CXType_Complex;
+    int nargs = clang_Cursor_getNumArguments(cursor);
+    if (nargs < 0 || nargs > 16) {
+        fprintf(ctx->jbo_out, "# skipped function %s with unsupported parameter count\n", name);
+        clang_disposeString(name_string);
+        return CXChildVisit_Continue;
+    }
+
+    char wrapper[160];
+    snprintf(wrapper, sizeof wrapper, "jbo_wrap_%s", name);
+    fprintf(ctx->jbo_out, "extern-fn %s %s", ctx->alias, wrapper);
+    if (result_record) fputs(" ptr", ctx->jbo_out);
+
+    char arg_types[16][8];
+    char arg_c_types[16][256];
+    int arg_records[16] = {0};
+    for (int i = 0; i < nargs; ++i) {
+        CXCursor arg = clang_Cursor_getArgument(cursor, i);
+        CXType arg_type = clang_getCursorType(arg);
+        CXType canonical = clang_getCanonicalType(arg_type);
+        if (!cx_supported_ffi_type(arg_type)) {
+            fprintf(ctx->jbo_out, "# skipped function %s with unsupported parameter type\n", name);
+            clang_disposeString(name_string);
+            return CXChildVisit_Continue;
+        }
+        arg_records[i] = canonical.kind == CXType_Record ||
+                         canonical.kind == CXType_Vector ||
+                         canonical.kind == CXType_Complex;
+        snprintf(arg_types[i], sizeof arg_types[i], "%s",
+                 arg_records[i] ? "ptr" : cx_ffi_type(arg_type));
+        cx_type_text(arg_type, arg_c_types[i], sizeof arg_c_types[i]);
+        fprintf(ctx->jbo_out, " %s", arg_types[i]);
+    }
+    fprintf(ctx->jbo_out, " -> %s.\n", result_record ? "void" : result_kind);
+
+    char result_c_type[256];
+    cx_type_text(result_type, result_c_type, sizeof result_c_type);
+    const char *wrapper_result = (result_kind && !strcmp(result_kind, "void")) || result_record
+        ? "void" : cx_ffi_c_type(result_kind);
+    fprintf(ctx->c_out, "%s %s(", wrapper_result, wrapper);
+    int comma = 0;
+    if (result_record) {
+        fputs("void *jbo_out", ctx->c_out);
+        comma = 1;
+    }
+    for (int i = 0; i < nargs; ++i) {
+        if (comma) fputs(", ", ctx->c_out);
+        fprintf(ctx->c_out, "%s jbo_arg%d",
+                arg_records[i] ? "void *" : cx_ffi_c_type(arg_types[i]), i);
+        comma = 1;
+    }
+    if (!comma) fputs("void", ctx->c_out);
+    fputs(") {\n  ", ctx->c_out);
+    if (result_record)
+        fprintf(ctx->c_out, "*(%s *)jbo_out = ", result_c_type);
+    else if (strcmp(result_kind, "void"))
+        fputs("return ", ctx->c_out);
+    fprintf(ctx->c_out, "%s(", name);
+    for (int i = 0; i < nargs; ++i) {
+        if (i) fputs(", ", ctx->c_out);
+        if (arg_records[i])
+            fprintf(ctx->c_out, "*((%s *)jbo_arg%d)", arg_c_types[i], i);
+        else
+            fprintf(ctx->c_out, "(%s)jbo_arg%d", arg_c_types[i], i);
+    }
+    fputs(");\n}\n", ctx->c_out);
+    ++ctx->nfunctions;
+    clang_disposeString(name_string);
+    return CXChildVisit_Continue;
+}
+#endif
+
+int cimport_wrap_header(const char *header_path, const char *c_path,
+                        const char *jbo_path, const char *alias,
+                        const char **clang_args, int nargs) {
+    if (!header_path || !c_path || !jbo_path || !alias || !*alias) {
+        fputs("Error: invalid C header wrapper arguments\n", stderr);
+        return 1;
+    }
+#ifndef JBO_HAS_LIBCLANG
+    (void)clang_args;
+    (void)nargs;
+    fputs("Error: jbo wrap requires a build with libclang support\n", stderr);
+    return 1;
+#else
+    FILE *c_out = fopen(c_path, "w");
+    FILE *jbo_out = fopen(jbo_path, "w");
+    if (!c_out || !jbo_out) {
+        if (c_out) fclose(c_out);
+        if (jbo_out) fclose(jbo_out);
+        perror(!c_out ? c_path : jbo_path);
+        return 1;
+    }
+    fprintf(c_out, "#include <stdint.h>\n#include <stdbool.h>\n#include \"%s\"\n", header_path);
+    CXIndex index = clang_createIndex(0, 0);
+    CXTranslationUnit tu = clang_parseTranslationUnit(
+        index, header_path, clang_args, nargs, NULL, 0, CXTranslationUnit_SkipFunctionBodies);
+    if (!tu) {
+        fprintf(stderr, "Error: libclang failed to parse %s\n", header_path);
+        clang_disposeIndex(index);
+        fclose(c_out);
+        fclose(jbo_out);
+        return 1;
+    }
+    CWrapContext ctx = {c_out, jbo_out, alias, 0};
+    clang_visitChildren(clang_getTranslationUnitCursor(tu), visit_wrap_decl, &ctx);
+    clang_disposeTranslationUnit(tu);
+    clang_disposeIndex(index);
+    int failed = ferror(c_out) || ferror(jbo_out);
+    if (fclose(c_out) != 0 || fclose(jbo_out) != 0) failed = 1;
+    if (failed) {
+        fprintf(stderr, "Error: failed writing C wrappers for %s\n", header_path);
+        return 1;
+    }
+    return 0;
+#endif
+}
+
 int cimport_bind(const char *header_path,
                  const char **c_sources, int nsources,
                  const char *out_prefix) {
@@ -338,7 +568,7 @@ int cimport_bind(const char *header_path,
     fprintf(out, "girzu .c .%s.\n", pkg);
     fprintf(out, "load-lib %s \"lib%s.so\".\n\n", pkg, pkg);
 
-#ifdef JBOCC_HAS_LIBCLANG
+#ifdef JBO_HAS_LIBCLANG
     CXIndex idx = clang_createIndex(0, 0);
     CXTranslationUnit tu = clang_parseTranslationUnit(
         idx, header_path, NULL, 0, NULL, 0, CXTranslationUnit_None);
@@ -362,7 +592,7 @@ int cimport_bind(const char *header_path,
     printf("Generated %s\n", jbo_path);
 
     if (nsources > 0) {
-        const char *cc = getenv("JBOCC_CC");
+        const char *cc = getenv("JBO_CC");
         if (!cc || !*cc) cc = "cc";
         char ar_cmd[2048];
         int pos = snprintf(ar_cmd, sizeof ar_cmd, "ar rcs \"%s\"", arch_path);

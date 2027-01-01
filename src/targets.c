@@ -169,7 +169,7 @@ static void emit_cuda_ptx(void) {
     if (!ptx_first) fputs(", 10, 0", assembly);
     else fputs("0", assembly);
     asm_line("};");
-    asm_line(".visible .entry jbocc_main() {");
+    asm_line(".visible .entry jbo_main() {");
     if (!ptx_first) {
         asm_line("    .reg .b64 %rd<2>;");
         asm_line("    .param .b64 param0;");

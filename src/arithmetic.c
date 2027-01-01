@@ -1028,7 +1028,7 @@ static Value parse_array_ctor(Parser *p, int active, int depth) {
         if (p->error) return number(0);
         if (active) {
             if (szv.boolean || !isfinite(szv.n) || szv.n < 0 || szv.n > MAX_ARRAY_LEN || trunc(szv.n) != szv.n)
-                return fail(p, "array length must be an integer 0..4096");
+                return fail(p, "array length must be an integer 0..1048576");
             len = (size_t)szv.n;
         }
     }
@@ -1099,6 +1099,13 @@ typedef struct {
  * propagates through every enclosing conditional/loop without executing
  * subsequent statements. Block boundaries have already been matched when
  * the definition was parsed, including code that is never executed. */
+/* Reuse the existing collection assignment evaluator with the function's
+ * local bindings. Declarations still belong to the surrounding program. */
+static int collection_write(const char *line) {
+    return (!strncmp(line, "jmina ", 6) || (strchr(line, '[') && strchr(line, '='))) &&
+           array_is_stmt(line) && strncmp(line, "cnino ", 6);
+}
+
 static void execute_function_range(Function *f, Parser *body, size_t start, size_t end,
                                    int depth, FunctionExec *exec) {
     for (size_t i = start; i < end && !body->error && !exec->returned; ++i) {
@@ -1191,6 +1198,10 @@ static void execute_function_range(Function *f, Parser *body, size_t start, size
             code[count++] = (Instruction){PRINT, 0, 0, 0};
             continue;
         }
+        if (collection_write(line)) {
+            body->error = array_stmt(line, body->level);
+            continue;
+        }
         if (exec->is_method && struct_is_stmt(line)) {
             if (!strncmp(line, "cnino ", 6) && exec->nlocal < 16) {
                 const char *sp = line + strlen(line);
@@ -1277,6 +1288,11 @@ static Value call_function(Parser *p, int active, int depth, int verbal) {
             if (f->param_arity[i] >= 0 && (int)cb->arity != f->param_arity[i]) {
                 nbindings = body.base;
                 return fail(p, "callback function arity mismatch");
+            }
+        } else if (f->param_types[i] >= TY_ARRAY_BASE) {
+            if (args[i].kind != f->param_types[i]) {
+                nbindings = body.base;
+                return fail(p, "array argument has the wrong element type");
             }
         } else if (f->param_types[i] >= 0 && f->param_types[i] < TY_STRUCT_BASE) {
             const char *err = cast_typed_value(f->param_types[i], &args[i]);
@@ -1912,7 +1928,7 @@ const char *function_line(const char *line) {
         for (size_t i = 0; i < pending->arity; ++i)
             if (pending->param_types[i] == TY_FUNC_BASE) { has_cb_param = 1; break; }
     }
-    if (pending && (has_cb_param || pending->owner_type >= 0 || pending->ret_type >= TY_ARRAY_BASE || !strncmp(line, "ro ", 3) || !strcmp(line, "fanmo ro") || strstr(line, " du ") || !strncmp(line, "gasnu ", 6))) {
+    if (pending && (collection_write(line) || has_cb_param || pending->owner_type >= 0 || pending->ret_type >= TY_ARRAY_BASE || !strncmp(line, "ro ", 3) || !strcmp(line, "fanmo ro") || strstr(line, " du ") || !strncmp(line, "gasnu ", 6))) {
         if (is_ret) {
             const char *expr = line + 5;
             while (isspace((unsigned char)*expr)) ++expr;
@@ -2325,8 +2341,13 @@ static Value parse(Parser *p, int min, int active, int depth, int *assignment) {
                         left.str = ffi_intern_str(sbuf, strlen(sbuf));
                 }
             }
-            else if (active && !b && p->token.op != SET) return fail(p,"undefined variable");
             else if (b) left = b->value;
+            else if (active && p->token.op != SET) {
+                int elem = array_get_elem_kind(name);
+                if (elem < 0 || array_get_type(name) < 0) return fail(p, "undefined variable");
+                left.kind = TY_ARRAY_BASE + elem;
+                snprintf(left.inst, sizeof left.inst, "%s", name);
+            }
         }
         }
     } else if (first.op == NULL_LIT) {

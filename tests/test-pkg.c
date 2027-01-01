@@ -67,14 +67,14 @@ int main(void) {
 #ifdef _WIN32
     const char *tmp = getenv("TEMP");
     if (!tmp) tmp = ".";
-    snprintf(base_buf, sizeof base_buf, "%s\\jbocc_pkg_test", tmp);
+    snprintf(base_buf, sizeof base_buf, "%s\\jbo_pkg_test", tmp);
     const char *base = base_buf;
     char cmd[1024];
     snprintf(cmd, sizeof cmd,
              "rmdir /s /q \"%s\" 2>nul & mkdir \"%s\" \"%s\\src\" \"%s\\empty\" \"%s\\cache\" \"%s\\work\" \"%s\\bare.git\"",
              base, base, base, base, base, base, base);
 #else
-    snprintf(base_buf, sizeof base_buf, "/tmp/jbocc_pkg_test");
+    snprintf(base_buf, sizeof base_buf, "/tmp/jbo_pkg_test");
     const char *base = base_buf;
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf %s && mkdir -p %s/src %s/empty %s/cache %s/work %s/bare.git",
@@ -147,15 +147,15 @@ int main(void) {
         setenv("GIT_CONFIG_VALUE_0", "all", 1);
 #endif
 #ifndef _WIN32
-        setenv("JBO_PKG_CACHE", "/tmp/jbocc_pkg_test/cache", 1);
-        CHECK(system("git init --bare /tmp/jbocc_pkg_test/bare.git >/dev/null 2>&1 && git -C /tmp/jbocc_pkg_test/bare.git symbolic-ref HEAD refs/heads/main") == 0);
-        CHECK(system("git init /tmp/jbocc_pkg_test/work >/dev/null 2>&1") == 0);
+        setenv("JBO_PKG_CACHE", "/tmp/jbo_pkg_test/cache", 1);
+        CHECK(system("git init --bare /tmp/jbo_pkg_test/bare.git >/dev/null 2>&1 && git -C /tmp/jbo_pkg_test/bare.git symbolic-ref HEAD refs/heads/main") == 0);
+        CHECK(system("git init /tmp/jbo_pkg_test/work >/dev/null 2>&1") == 0);
         snprintf(p_buf, sizeof p_buf, "%s/work/jbo.package.json", base); write_file_str(p_buf,
             "{\"name\":\"sample-lib\",\"author\":\"dev@jbo.org\",\"version\":\"anything\",\"outputs\":[{\"name\":\"s\",\"type\":\"shell\",\"command\":\"echo dep\"}]}");
-        CHECK(system("cd /tmp/jbocc_pkg_test/work && git config user.email t@t.com && git config user.name t && git add . && git commit -m c1 >/dev/null 2>&1 && git remote add origin file:///tmp/jbocc_pkg_test/bare.git && git push -u origin HEAD:main >/dev/null 2>&1") == 0);
+        CHECK(system("cd /tmp/jbo_pkg_test/work && git config user.email t@t.com && git config user.name t && git add . && git commit -m c1 >/dev/null 2>&1 && git remote add origin file:///tmp/jbo_pkg_test/bare.git && git push -u origin HEAD:main >/dev/null 2>&1") == 0);
 
         char c1_sha[64] = {0};
-        FILE *pp = popen("git -C /tmp/jbocc_pkg_test/work rev-parse HEAD", "r");
+        FILE *pp = popen("git -C /tmp/jbo_pkg_test/work rev-parse HEAD", "r");
         CHECK(pp && fgets(c1_sha, sizeof c1_sha, pp));
         pclose(pp);
         size_t sl = strlen(c1_sha);
@@ -163,30 +163,30 @@ int main(void) {
 
         /* Second commit on main */
         snprintf(p_buf, sizeof p_buf, "%s/work/extra.txt", base); write_file_str(p_buf, "v2\n");
-        CHECK(system("cd /tmp/jbocc_pkg_test/work && git add . && git commit -m c2 >/dev/null 2>&1 && git push origin HEAD:main >/dev/null 2>&1") == 0);
+        CHECK(system("cd /tmp/jbo_pkg_test/work && git add . && git commit -m c2 >/dev/null 2>&1 && git push origin HEAD:main >/dev/null 2>&1") == 0);
 
         /* Fetch default main latest */
         char local_dir[512], sha[64];
         CHECK(jbo_pkg_fetch_dep("github.com/jbo-org/sample-lib", "main", "",
-                                "file:///tmp/jbocc_pkg_test/bare.git",
+                                "file:///tmp/jbo_pkg_test/bare.git",
                                 local_dir, sizeof local_dir, sha, sizeof sha,
                                 err, sizeof err) == 1);
         CHECK(strlen(sha) >= 7 && strcmp(sha, c1_sha) != 0);
 
         /* Fetch explicit earlier commit on main */
         CHECK(jbo_pkg_fetch_dep("github.com/jbo-org/sample-lib", "main", c1_sha,
-                                "file:///tmp/jbocc_pkg_test/bare.git",
+                                "file:///tmp/jbo_pkg_test/bare.git",
                                 local_dir, sizeof local_dir, sha, sizeof sha,
                                 err, sizeof err) == 1);
         CHECK(!strcmp(sha, c1_sha));
 
         /* Reject bogus checkout not on branch */
         CHECK(jbo_pkg_fetch_dep("github.com/jbo-org/sample-lib", "main", "0000000000000000000000000000000000000000",
-                                "file:///tmp/jbocc_pkg_test/bare.git",
+                                "file:///tmp/jbo_pkg_test/bare.git",
                                 local_dir, sizeof local_dir, sha, sizeof sha,
                                 err, sizeof err) == 0);
 
-        CHECK(jbo_pkg_write_lock("/tmp/jbocc_pkg_test/jbo.lock", mp) == 1);
+        CHECK(jbo_pkg_write_lock("/tmp/jbo_pkg_test/jbo.lock", mp) == 1);
 #endif
     }
 
@@ -194,7 +194,7 @@ int main(void) {
     snprintf(cmd, sizeof cmd, "rmdir /s /q \"%s\" 2>nul", base);
     CHECK(system(cmd) == 0);
 #else
-    CHECK(system("rm -rf /tmp/jbocc_pkg_test") == 0);
+    CHECK(system("rm -rf /tmp/jbo_pkg_test") == 0);
 #endif
     printf("test_pkg PASSED\n");
     return 0;

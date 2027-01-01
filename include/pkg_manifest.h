@@ -95,9 +95,9 @@ int jbo_pkg_cmd_init(const char *dir);
 int jbo_pkg_cmd_validate(const char *manifest_path);
 int jbo_pkg_cmd_fetch(const char *manifest_path);
 int jbo_pkg_cmd_build(const char *manifest_path, const char *target_name,
-                      int allow_shell, const char *jbocc_exe);
+                      int allow_shell, const char *jbo_exe);
 int jbo_pkg_cmd_run(const char *manifest_path, const char *target_name,
-                    int allow_shell, const char *jbocc_exe);
+                    int allow_shell, const char *jbo_exe);
 
 /* Source-level statement helper: require <sitename>/<provider>/<package>[@n.n.n] */
 int jbo_pkg_is_require_stmt(const char *line);

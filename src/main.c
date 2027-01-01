@@ -1,3 +1,8 @@
+#ifndef _WIN32
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#endif
 #include "argparse.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -18,6 +23,7 @@
 #include "ffi_runtime.h"
 #include "ffi_input.h"
 #include "pkg_manifest.h"
+#include "wrap.h"
 #include "jbo_vm.h"
 #include "vm_lower.h"
 FfiContext *g_ffi_ctx;
@@ -169,7 +175,7 @@ static const char *import_library(const char *coord, const char *output) {
             if (o->sources[j][0] == '/') snprintf(path, sizeof path, "%s", o->sources[j]);
             else snprintf(path, sizeof path, "%s/%s", m->root_dir, o->sources[j]);
             FILE *file = fopen(path, "r");
-            if (!file || compile_source(file, NULL)) error = "cannot compile library source";
+            if (!file || compile_source(file, NULL, NULL)) error = "cannot compile library source";
             if (file) fclose(file);
             if (error) { fprintf(stderr, "%s\n", path); break; }
         }
@@ -181,10 +187,171 @@ static const char *import_library(const char *coord, const char *output) {
     return error;
 }
 
+static char cur_import_file[512];
+static char import_visited[128][512];
+static size_t import_nvisited;
+static char import_stack[32][512];
+static size_t import_depth;
+static char import_err[1024];
+static const char *include_dir_arg;
+static const char *include_dirs[128];
+static size_t include_dir_count;
+
+static int add_include_dir(struct argparse *parser, const struct argparse_option *option) {
+    (void)parser;
+    (void)option;
+    if (include_dir_count == sizeof include_dirs / sizeof include_dirs[0]) {
+        fputs("Error: too many include directories\n", stderr);
+        exit(1);
+    }
+    include_dirs[include_dir_count++] = include_dir_arg;
+    return 0;
+}
+
+static int canon_path(const char *in, char *out, size_t cap) {
+#ifdef _WIN32
+    return _fullpath(out, in, cap) != NULL;
+#else
+    char *resolved = realpath(in, NULL);
+    if (!resolved) return 0;
+    int fits = strlen(resolved) < cap;
+    if (fits) strcpy(out, resolved);
+    free(resolved);
+    return fits;
+#endif
+}
+
+static const char *do_import_file(const char *req_path) {
+    char candidate[1024];
+    char resolved[512];
+    int found = 0;
+    int absolute = req_path[0] == '/' || (req_path[0] && req_path[1] == ':');
+    if (absolute) {
+        found = canon_path(req_path, resolved, sizeof resolved);
+    } else if (cur_import_file[0]) {
+        const char *sl = strrchr(cur_import_file, '/');
+        const char *bs = strrchr(cur_import_file, '\\');
+        if (bs && (!sl || bs > sl)) sl = bs;
+        if (sl) {
+            size_t dlen = (size_t)(sl - cur_import_file);
+            snprintf(candidate, sizeof candidate, "%.*s/%s", (int)dlen, cur_import_file, req_path);
+        } else {
+            snprintf(candidate, sizeof candidate, "%s", req_path);
+        }
+        found = canon_path(candidate, resolved, sizeof resolved);
+    }
+    for (size_t i = 0; !absolute && !found && i < include_dir_count; ++i) {
+        int written = snprintf(candidate, sizeof candidate, "%s/%s", include_dirs[i], req_path);
+        if (written >= 0 && (size_t)written < sizeof candidate)
+            found = canon_path(candidate, resolved, sizeof resolved);
+    }
+    if (!absolute && !found && !cur_import_file[0])
+        found = canon_path(req_path, resolved, sizeof resolved);
+    if (!absolute && !found) {
+        const char *jp = getenv("JBO_PATH");
+        if (jp && *jp) {
+            const char *p = jp;
+            while (*p && !found) {
+#ifdef _WIN32
+                const char *sep = strchr(p, ';');
+#else
+                const char *sep = strchr(p, ':');
+#endif
+                size_t len = sep ? (size_t)(sep - p) : strlen(p);
+                if (len) {
+                    if (len < sizeof candidate) {
+                        int written = snprintf(candidate, sizeof candidate, "%.*s/%s", (int)len, p, req_path);
+                        if (written >= 0 && (size_t)written < sizeof candidate)
+                            found = canon_path(candidate, resolved, sizeof resolved);
+                    }
+                }
+                p = sep ? sep + 1 : "";
+            }
+        }
+    }
+    if (!found) {
+        snprintf(import_err, sizeof import_err, "cannot resolve import '%s'", req_path);
+        return import_err;
+    }
+    for (size_t i = 0; i < import_depth; ++i) {
+        if (!strcmp(import_stack[i], resolved)) {
+            size_t off = (size_t)snprintf(import_err, sizeof import_err, "import cycle: ");
+            for (size_t j = i; j < import_depth && off + 8 < sizeof import_err; ++j) {
+                size_t room = sizeof import_err - off;
+                int written = snprintf(import_err + off, room, "%s -> ", import_stack[j]);
+                if (written < 0 || (size_t)written >= room) return import_err;
+                off += (size_t)written;
+            }
+            snprintf(import_err + off, sizeof import_err - off, "%s", resolved);
+            return import_err;
+        }
+    }
+    for (size_t i = 0; i < import_nvisited; ++i) {
+        if (!strcmp(import_visited[i], resolved)) return NULL;
+    }
+    if (import_nvisited >= 128) return "too many imported files";
+    if (import_depth >= 32) return "import nesting too deep";
+    strcpy(import_visited[import_nvisited++], resolved);
+    strcpy(import_stack[import_depth++], resolved);
+    char saved_file[512];
+    strcpy(saved_file, cur_import_file);
+    strcpy(cur_import_file, resolved);
+    FILE *f = fopen(resolved, "r");
+    if (!f) {
+        strcpy(cur_import_file, saved_file);
+        --import_depth;
+        snprintf(import_err, sizeof import_err, "cannot open import '%s'", resolved);
+        return import_err;
+    }
+    int failed = compile_source(f, NULL, resolved);
+    fclose(f);
+    strcpy(cur_import_file, saved_file);
+    --import_depth;
+    if (failed) {
+        snprintf(import_err, sizeof import_err, "error in imported file '%s'", resolved);
+        return import_err;
+    }
+    return NULL;
+}
+
+static int parse_import_stmt(const char *line, char *out, size_t cap) {
+    const char *p = NULL;
+    int is_append_keyword = 0;
+    if (!strncmp(line, "import ", 7)) p = line + 7;
+    else if (!strncmp(line, "jmina ", 6)) {
+        p = line + 6;
+        is_append_keyword = 1;
+    }
+    else return 0;
+    while (isspace((unsigned char)*p)) ++p;
+    if (*p != '"') return is_append_keyword ? 0 : -1;
+    ++p;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        if (n + 1 >= cap) return -1;
+        out[n++] = *p++;
+    }
+    if (*p != '"' || n == 0) return -1;
+    out[n] = 0;
+    ++p;
+    while (isspace((unsigned char)*p)) ++p;
+    return *p == 0 ? 1 : -1;
+}
+
 const char *compile_sentence(char *line, size_t start) {
     line_number = start;
     const char *sep = " ";
     if (loop_done) return "code after infinite loop";
+    {
+        char imp_path[256];
+        int imp = parse_import_stmt(line, imp_path, sizeof imp_path);
+        if (imp < 0) return "invalid import statement (expected import \"path/to/file.jbo\".)";
+        if (imp > 0) {
+            const char *err = do_import_file(imp_path);
+            line_number = start;
+            return err;
+        }
+    }
     if (jbo_pkg_is_require_stmt(line)) {
         char coord[256];
         if (!jbo_pkg_extract_require_coord(line, coord, sizeof coord))
@@ -230,7 +397,7 @@ const char *compile_sentence(char *line, size_t start) {
         if (end_while || end_for || end_do) {
             if (wf->nested > 0) {
                 --wf->nested;
-                if (wf->nbody == MAX_WHILE_BODY) return "loop body exceeds 256 statements";
+                if (wf->nbody == MAX_WHILE_BODY) return "loop body exceeds 4096 statements";
                 strcpy(wf->body[wf->nbody], line);
                 wf->body_lines[wf->nbody++] = start;
                 return NULL;
@@ -283,7 +450,7 @@ const char *compile_sentence(char *line, size_t start) {
             (!strncmp(line,"ro",2) && (!line[2] || isspace((unsigned char)line[2]))) ||
             !strcmp(line,"gasnu"))
             ++wf->nested;
-        if (wf->nbody == MAX_WHILE_BODY) return "loop body exceeds 256 statements";
+        if (wf->nbody == MAX_WHILE_BODY) return "loop body exceeds 4096 statements";
         strcpy(wf->body[wf->nbody], line);
         wf->body_lines[wf->nbody++] = start;
         return NULL;
@@ -675,9 +842,13 @@ static int resolve_target_runtime(const char *target, const char *self_exe, char
         fprintf(stderr, "Error: missing cross-toolchain '%s' for target '%s' (cannot build FFI runtime on demand)\n", cc, target);
         return 0;
     }
-    char cmd[1024];
-    snprintf(cmd, sizeof cmd, "mkdir -p '%s' && cmake -S . -B '%s/build' -DCMAKE_C_COMPILER='%s' >/dev/null 2>&1 && cmake --build '%s/build' --target jbocc -j >/dev/null 2>&1 && cp '%s/build/jbo' '%s'",
-             cache_dir, cache_dir, cc, cache_dir, cache_dir, out_path);
+    char cmd[4096];
+    int cn = snprintf(cmd, sizeof cmd, "mkdir -p '%s' && cmake -S . -B '%s/build' -DCMAKE_C_COMPILER='%s' >/dev/null 2>&1 && cmake --build '%s/build' --target jbo -j >/dev/null 2>&1 && cp '%s/build/jbo' '%s'",
+                      cache_dir, cache_dir, cc, cache_dir, cache_dir, out_path);
+    if (cn < 0 || (size_t)cn >= sizeof cmd) {
+        fprintf(stderr, "Error: runtime build command too long for target '%s'\n", target);
+        return 0;
+    }
     if (system(cmd) != 0) {
         fprintf(stderr, "Error: failed to build FFI runtime for target '%s' with '%s'\n", target, cc);
         return 0;
@@ -688,14 +859,27 @@ static int resolve_target_runtime(const char *target, const char *self_exe, char
 int main(int argc, char **argv) {
     int trailer_rc = try_run_vm_trailer(argv[0]);
     if (trailer_rc >= 0) return trailer_rc;
+    if (argc >= 6 && !strcmp(argv[1], "_wrap-header"))
+        return cimport_wrap_header(argv[3], argv[4], argv[5], argv[2],
+                                   (const char **)(argv + 6), argc - 6);
     if (argc >= 2) {
         int allow_shell = 0;
         const char *target_name = NULL;
         const char *manifest_path = "jbo.package.json";
+        const char *wrap_output = NULL;
         for (int i = 2; i < argc; ++i) {
             if (!strcmp(argv[i], "--allow-shell")) allow_shell = 1;
             else if (!strcmp(argv[i], "--manifest") && i + 1 < argc) manifest_path = argv[++i];
+            else if ((!strcmp(argv[i], "--output") || !strcmp(argv[i], "-o")) && i + 1 < argc)
+                wrap_output = argv[++i];
             else if (!target_name && argv[i][0] != '-') target_name = argv[i];
+        }
+        if (!strcmp(argv[1], "wrap")) {
+            if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))) {
+                puts("Usage: jbo wrap [PROJECT_DIR] [--output DIR]");
+                return 0;
+            }
+            return jbo_wrap_cmd(argv[0], target_name ? target_name : ".", wrap_output);
         }
         if (!strcmp(argv[1], "init"))     return jbo_pkg_cmd_init(target_name ? target_name : ".");
         if (!strcmp(argv[1], "validate")) return jbo_pkg_cmd_validate(manifest_path);
@@ -723,6 +907,7 @@ int main(int argc, char **argv) {
         OPT_BOOLEAN('e', "english", &english, "translate printed quotes into English", NULL, 0, OPT_NONEG),
         OPT_BOOLEAN(0, "bind-c", &bind_c, "parse C header (+ optional .c sources) into <out>.jbo and <out>.a", NULL, 0, OPT_NONEG),
         OPT_STRING(0, "package-path", &package_path, "local root containing package directories", NULL, 0, 0),
+        OPT_STRING('I', "include-dir", &include_dir_arg, "add a directory to the source import search path", add_include_dir, 0, 0),
         OPT_STRING(0, "input-language", &input_lang, "input token language: jbo (default), en, or .json path (-il)", NULL, 0, 0),
         OPT_INTEGER('M', "max-memory", &max_mem, "limit dynamic memory pool to N bytes (0 = unlimited)", NULL, 0, 0),
         OPT_BOOLEAN(0, "emit", &listing, "show instructions", NULL, 0, OPT_NONEG),
@@ -885,7 +1070,14 @@ int main(int argc, char **argv) {
     atexit(cleanup);
     selected_target = target;
     EVAL = run;
-    int failed = compile_source(in,source);
+    if (path && strcmp(path, "-") != 0) {
+        if (!canon_path(path, cur_import_file, sizeof cur_import_file))
+            snprintf(cur_import_file, sizeof cur_import_file, "%s", path);
+        if (import_nvisited < 128) strcpy(import_visited[import_nvisited++], cur_import_file);
+        if (import_depth < 32) strcpy(import_stack[import_depth++], cur_import_file);
+    }
+    int failed = compile_source(in,source,NULL);
+    if (path && strcmp(path, "-") != 0 && import_depth) --import_depth;
     if (in && in != stdin) fclose(in);
     if (failed) return 1;
     if (in_function()) {

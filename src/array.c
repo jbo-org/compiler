@@ -62,7 +62,7 @@ const char *array_extend(const char *dst_name, const char *src_name, size_t *out
     if (dst->elem_kind != src->elem_kind)
         return "type mismatch in .extend(): array element types must match";
     if (dst->len + src->len > MAX_ARRAY_LEN)
-        return "array length exceeds 4096 in .extend()";
+        return "array length exceeds 1048576 in .extend()";
     size_t nlen = dst->len + src->len;
     size_t esz = 8;
     switch (dst->elem_kind) {
@@ -95,6 +95,11 @@ const char *array_extend(const char *dst_name, const char *src_name, size_t *out
     dst->len = nlen;
     if (out_len) *out_len = nlen;
     return NULL;
+}
+const char *array_get_elem_str(const char *name, size_t idx) {
+    int id = find_array(name);
+    if (id < 0 || arrays[id].type != ARR_STR || idx >= arrays[id].len) return NULL;
+    return arrays[id].strs[idx];
 }
 const char *array_get_elem_num(const char *name, size_t idx, double *out_num, int *out_kind) {
     int id = find_array(name);
@@ -208,7 +213,7 @@ const char *array_sized_method(const char *name, const char *method,
     if (!strcmp(method, ".reserve")) {
         if (nargs != 1) return ".reserve(cap) expects 1 argument";
         if (!isfinite(args[0]) || args[0] < 0 || args[0] > MAX_ARRAY_LEN)
-            return "array reserve capacity out of range (0..4096)";
+            return "array reserve capacity out of range (0..1048576)";
         size_t req = (size_t)args[0];
         uint64_t np = arena_reserve(a->ptr, req * esz);
         if (!np) return "out of memory reserving array";
@@ -221,7 +226,7 @@ const char *array_sized_method(const char *name, const char *method,
     if (!strcmp(method, ".resize") || !strcmp(method, ".zmadu")) {
         if (nargs != 1) return ".resize(len) expects 1 argument";
         if (!isfinite(args[0]) || args[0] < 0 || args[0] > MAX_ARRAY_LEN || trunc(args[0]) != args[0])
-            return "array resize length must be integer 0..4096";
+            return "array resize length must be integer 0..1048576";
         size_t nlen = (size_t)args[0];
         uint64_t np = arena_realloc(a->ptr, nlen * esz, nlen * esz);
         if (!np) return "out of memory resizing array";
@@ -238,7 +243,7 @@ const char *array_sized_method(const char *name, const char *method,
             return "array grow delta must be an integer";
         long long next = (long long)a->len + (long long)args[0];
         if (next < 0) next = 0;
-        if (next > MAX_ARRAY_LEN) return "array length exceeds 4096";
+        if (next > MAX_ARRAY_LEN) return "array length exceeds 1048576";
         size_t nlen = (size_t)next;
         uint64_t np = arena_realloc(a->ptr, nlen * esz, nlen * esz);
         if (!np) return "out of memory growing array";
@@ -338,7 +343,7 @@ const char *array_decl(const char *line, size_t depth) {
             const char *err = eval_expr(expr, depth, &d, &is_bool);
             if (err) return err;
             if (is_bool || !isfinite(d) || d < 0 || d > MAX_ARRAY_LEN || trunc(d) != d)
-                return "list length must be an integer 0..4096";
+                return "list length must be an integer 0..1048576";
             count_elems = (size_t)d;
         }
         Array *a = &arrays[narrays++];
@@ -383,7 +388,7 @@ const char *array_decl(const char *line, size_t depth) {
         const char *err = eval_expr(expr, depth, &d, &is_bool);
         if (err) return err;
         if (is_bool || !isfinite(d) || d < 0 || d > MAX_ARRAY_LEN || trunc(d) != d)
-            return "array length must be an integer 0..4096";
+            return "array length must be an integer 0..1048576";
         count_elems = (size_t)d;
         type_idx = n - 1;
     } else if (n != 4) {
@@ -442,10 +447,14 @@ static const char *eval_index(const Array *a, const char *idx_expr, size_t depth
 static int parse_quoted_string(const char *val, char *out, size_t cap) {
     size_t len = strlen(val);
     if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
-        size_t n = len - 2;
-        if (memchr(val + 1, '"', n)) return -1; /* no escaping quotes */
-        if (n >= cap) return -1;
-        memcpy(out, val + 1, n);
+        size_t n = 0;
+        for (size_t i = 1; i + 1 < len; ++i) {
+            if (val[i] == '"') return -1;
+            if (val[i] == '\\' && i + 2 < len &&
+                (val[i + 1] == '"' || val[i + 1] == '\\')) ++i;
+            if (n + 1 >= cap) return -1;
+            out[n++] = val[i];
+        }
         out[n] = 0;
         return 1;
     }
@@ -453,7 +462,7 @@ static int parse_quoted_string(const char *val, char *out, size_t cap) {
 }
 
 static const char *list_ensure(Array *a, size_t idx) {
-    if (idx >= MAX_ARRAY_LEN) return "list index out of bounds (max 4095)";
+    if (idx >= MAX_ARRAY_LEN) return "list index out of bounds (max 1048575)";
     if (idx >= a->cap) {
         size_t new_cap = a->cap ? a->cap : 8;
         while (new_cap <= idx) new_cap *= 2;
@@ -522,7 +531,7 @@ const char *array_assign(const char *name, const char *idx_expr, const char *val
                 return NULL;
             }
         }
-        if (a->len == MAX_ARRAY_LEN) return "map capacity exceeded (max 4096)";
+        if (a->len == MAX_ARRAY_LEN) return "map capacity exceeded (max 1048576)";
         if (a->len == a->cap) {
             size_t new_cap = a->cap ? a->cap * 2 : 8;
             if (new_cap > MAX_ARRAY_LEN) new_cap = MAX_ARRAY_LEN;

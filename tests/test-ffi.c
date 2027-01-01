@@ -17,7 +17,7 @@ static JboValue static_mul_i32(size_t nargs, const JboValue *args, void *ctx) {
     return jbo_val_i32(a * b);
 }
 
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
 static JboValue cb_double_i32(size_t nargs, const JboValue *args, void *ctx) {
     (void)ctx;
     CHECK(nargs == 1);
@@ -46,6 +46,9 @@ int main(int argc, char **argv) {
 
     /* 2. Load self-contained test shared library */
     CHECK(ffi_load_lib(ctx, "t", lib_path) == 1);
+    CHECK(ffi_load_lib(ctx, "t", lib_path) == 1);
+    CHECK(ffi_load_lib(ctx, "t", "/nonexistent/different.so") == 0);
+    CHECK(strstr(ffi_last_error(ctx), "library alias already loaded") != NULL);
     CHECK(ffi_find_symbol(ctx, "t", "test_add_i32") != NULL);
     CHECK(ffi_find_symbol(ctx, "t", "definitely_missing_symbol") == NULL);
     CHECK(strlen(ffi_last_error(ctx)) > 0);
@@ -94,7 +97,7 @@ int main(int argc, char **argv) {
     CHECK(ffi_is_stmt("extern-fn t test_add_i32 i32 i32 -> i32") == 1);
     CHECK(ffi_stmt(ctx, "extern-fn t test_add_i32 i32 i32 -> i32") == NULL);
 
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     JboValue ret;
     JboValue a2[2] = { jbo_val_i32(19), jbo_val_i32(23) };
     CHECK(ffi_call_func(ctx, "test_add_i32", 2, a2, &ret) == 1);
@@ -108,9 +111,9 @@ int main(int argc, char **argv) {
 
     JboValueKind k_str[1] = { JBO_VAL_STR };
     CHECK(ffi_bind_func(ctx, "t_strlen", "t", "test_strlen", JBO_VAL_U64, -1, 1, k_str, NULL, 0) == 1);
-    JboValue s1[1] = { jbo_val_str("jbocc") };
+    JboValue s1[1] = { jbo_val_str("jbo") };
     CHECK(ffi_call_func(ctx, "t_strlen", 1, s1, &ret) == 1);
-    CHECK(ret.as.u64 == 5);
+    CHECK(ret.as.u64 == 3);
 
     /* Opaque pointer & NULL check */
     JboValueKind k_i1[1] = { JBO_VAL_I32 };

@@ -1,5 +1,5 @@
 set -eu
-compiler=${1:-./build/jbocc}
+compiler=${1:-./build/jbo}
 check() {
     mode=--run
     if [ "${3:-}" = --emit ]; then mode=; fi
@@ -90,9 +90,47 @@ for mode in '' --asm; do
     test ! -s "$tmp/out"
 done
 echo 'Print checks passed'
+mkdir -p "$tmp/imports/include"
+cat > "$tmp/imports/app.jbo" <<'EOF'
+import "left.jbo".
+import "right.jbo".
+.demo .answer().
+EOF
+printf 'import "include/leaf.jbo".\n' > "$tmp/imports/left.jbo"
+printf 'import "leaf.jbo".\n' > "$tmp/imports/right.jbo"
+cat > "$tmp/imports/include/leaf.jbo" <<'EOF'
+cusku "leaf loaded".
+girzu .demo.
+fancu .answer() namcu gasnu
+    xruti 42.
+fanmo fancu.
+girzu .
+EOF
+"$compiler" --run -I "$tmp/absent" --include-dir "$tmp/imports/include" "$tmp/imports/app.jbo" > "$tmp/out"
+printf 'leaf loaded\n42\n' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/out"
+printf 'import "../app.jbo".\n' > "$tmp/imports/include/leaf.jbo"
+if "$compiler" --run "$tmp/imports/app.jbo" > "$tmp/out" 2>&1; then exit 1; fi
+grep -F 'leaf.jbo:1: import cycle:' "$tmp/out"
+printf '# line 1\nimport "missing.jbo".\n' > "$tmp/imports/include/leaf.jbo"
+if "$compiler" --run "$tmp/imports/app.jbo" > "$tmp/out" 2>&1; then exit 1; fi
+grep -F "leaf.jbo:2: cannot resolve import 'missing.jbo'" "$tmp/out"
 "$compiler" --help | grep -q "^Usage: jbo "
 "$compiler" --help | grep -q -- '--english'
 "$compiler" -h | grep -q -- '-e'
+project="$tmp/Hello New App"
+"$compiler" init "$project" > "$tmp/init"
+test -f "$project/jbo.package.json"
+test -f "$project/src/main.jbo"
+grep -q '"name": "hello-new-app"' "$project/jbo.package.json"
+"$compiler" validate --manifest "$project/jbo.package.json" > "$tmp/validate"
+"$compiler" run --manifest "$project/jbo.package.json" > "$tmp/project-run"
+grep -qx 'Hello from jbo!' "$tmp/project-run"
+"$compiler" build --manifest "$project/jbo.package.json" > "$tmp/project-build"
+"$project/.jbo-build/hello-new-app" > "$tmp/project-binary"
+grep -qx 'Hello from jbo!' "$tmp/project-binary"
+if "$compiler" init "$project" > "$tmp/out" 2>&1; then exit 1; fi
+grep -qx 'cusku "Hello from jbo!".' "$project/src/main.jbo"
 for args in '--c' '--bogus' '--emit --asm' 'examples/print/print.jbo examples/print/print.jbo'; do
     if "$compiler" $args > "$tmp/out" 2>&1; then exit 1; fi
 done
@@ -208,8 +246,8 @@ cp examples/scope/scope.jbo "$tmp/demo.jbo"
     test -s a.o
     "$driver" -S --eval 'mi citka ti'
     test -s a.S
-    if JBOCC_CC=missing-jbocc-tool "$driver" demo.jbo -o no-tool 2>err; then exit 1; fi
-    grep -q 'missing-jbocc-tool' err
+    if JBO_CC=missing-jbo-tool "$driver" demo.jbo -o no-tool 2>err; then exit 1; fi
+    grep -q 'missing-jbo-tool' err
     test ! -e no-tool
 )
 "$compiler" --emit examples/blink/blink.jbo > "$tmp/blink"
@@ -551,7 +589,7 @@ for bad in \
 done
 
 # Heterogeneous maps: cnino mapti <name> (any-type key & value)
-printf "5\njbocc\nanswer\n100\ntrue\ncoi ro do\n123\n" > "$tmp/expected"
+printf "5\njbo\nanswer\n100\ntrue\ncoi ro do\n123\n" > "$tmp/expected"
 "$compiler" --run examples/map/map.jbo > "$tmp/map-out"
 diff -u "$tmp/expected" "$tmp/map-out"
 "$compiler" --run --eval 'cnino mapti m. m[1] = "one". m[true] = "yes". m["1"] = "str". klani m. m[1]. m[true]. m["1"].' > "$tmp/map-keys"

@@ -13,8 +13,8 @@
  * Targets "#canvas" with a WebGL 1.0 (GLSL ES 1.00) context so pure JBO apps
  * using cpacu_sorcu glfw / bartu_fancu glfw* run unchanged in the browser.
  *
- * When built with -sASYNCIFY and -DJBOCC_HAS_ASYNCIFY=1, glfwSwapBuffers()
- * yields to the browser event loop via emscripten_sleep(0) so synchronous
+ * When built with -sASYNCIFY and -DJBO_HAS_ASYNCIFY=1, glfwSwapBuffers()
+ * yields to the browser event loop via emscripten_sleep() so synchronous
  * `cabna glfwWindowShouldClose(win) == 0 gasnu ... fanmo cabna.` loops never
  * freeze the main thread.
  */
@@ -273,10 +273,20 @@ static JboValue web_glfw_window_should_close(size_t nargs, const JboValue *args,
     return jbo_val_i32(g_should_close);
 }
 
+#ifdef JBO_HAS_ASYNCIFY
+EM_JS(int, web_frame_delay, (void), {
+    const swap = Module['onGlfwSwapBuffers'];
+    return swap ? swap() : 0;
+});
+#endif
+
 static JboValue web_glfw_swap_buffers(size_t nargs, const JboValue *args, void *ctx) {
     (void)nargs; (void)args; (void)ctx;
-#ifdef JBOCC_HAS_ASYNCIFY
-    emscripten_sleep(0);
+#ifdef JBO_HAS_ASYNCIFY
+    /* Hosts can request a delay in milliseconds at the presentation boundary.
+     * Keep the normal zero-delay yield when no host scheduler is installed. */
+    int delay = web_frame_delay();
+    emscripten_sleep(delay > 0 ? delay : 0);
 #endif
     return jbo_val_void();
 }
@@ -329,5 +339,5 @@ void ffi_web_register_defaults(FfiContext *ctx) {
 
 #else
 /* Non-Emscripten builds compile this unit as an empty translation unit. */
-typedef int jbocc_ffi_web_glfw_unused;
+typedef int jbo_ffi_web_glfw_unused;
 #endif /* __EMSCRIPTEN__ */

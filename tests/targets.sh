@@ -68,13 +68,13 @@ for pair in \
         esac
         "$clang" -target "$triple" "$@" -c "$tmp/p.S" -o "$tmp/p.o"
     done
-    JBOCC_CLANG="$clang" "$compiler" --target "$target" -c examples/scope/scope.jbo -o "$tmp/driver.o"
+    JBO_CLANG="$clang" "$compiler" --target "$target" -c examples/scope/scope.jbo -o "$tmp/driver.o"
     test -s "$tmp/driver.o"
     echo "$target passed"
 done
 
 # Cross-assemble bare-metal ARM targets when arm-none-eabi-gcc is available.
-if command -v "${JBOCC_ARM_CC:-arm-none-eabi-gcc}" >/dev/null 2>&1; then
+if command -v "${JBO_ARM_CC:-arm-none-eabi-gcc}" >/dev/null 2>&1; then
     for target in rp2040 rp2350-geek rp2350b-plus-w rp2350-matrix xiao-mg24 xiao-samd21 uno-r4-wifi uno-q-mcu microbit-wukong rak4631 nrf54l15-dk an54lq-db-15 an54lq-uat teensy41 artemis-atp adf4351-rf nucleo-l010rb zynq-7010; do
         "$compiler" --target "$target" -c examples/blink/blink.jbo -o "$tmp/arm.o"
         test -s "$tmp/arm.o"
@@ -86,7 +86,7 @@ if command -v "${JBOCC_ARM_CC:-arm-none-eabi-gcc}" >/dev/null 2>&1; then
 fi
 
 # Cross-assemble AVR targets when avr-gcc is available.
-if command -v "${JBOCC_AVR_CC:-avr-gcc}" >/dev/null 2>&1; then
+if command -v "${JBO_AVR_CC:-avr-gcc}" >/dev/null 2>&1; then
     for target in uno-r3 teensy2pp; do
         "$compiler" --target "$target" -c examples/blink/blink.jbo -o "$tmp/avr.o"
         test -s "$tmp/avr.o"
@@ -95,7 +95,7 @@ if command -v "${JBOCC_AVR_CC:-avr-gcc}" >/dev/null 2>&1; then
 fi
 
 # Cross-assemble Xtensa ESP32-S3 targets when xtensa-esp32s3-elf-gcc is available.
-if command -v "${JBOCC_XTENSA_CC:-xtensa-esp32s3-elf-gcc}" >/dev/null 2>&1; then
+if command -v "${JBO_XTENSA_CC:-xtensa-esp32s3-elf-gcc}" >/dev/null 2>&1; then
     for file in $generic examples/blink/blink.jbo examples/cam/cam.jbo examples/cam-ov3660/cam-ov3660.jbo; do
         "$compiler" --target esp32-s3 -c "$file" -o "$tmp/s3.o"
         test -s "$tmp/s3.o"

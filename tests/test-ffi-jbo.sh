@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-JBOCC="$1"
+JBO="$1"
 TESTLIB="$2"
 TMPDIR_TEST=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_TEST"' EXIT
@@ -71,7 +71,7 @@ fanmo cabna.
 acc.
 EOF
 
-OUT=$("$JBOCC" --run "$TMPDIR_TEST/ffi_e2e.jbo")
+OUT=$("$JBO" --run "$TMPDIR_TEST/ffi_e2e.jbo")
 EXPECTED="42
 14
 hello-from-c-ffi
@@ -96,7 +96,7 @@ if [ "$OUT" != "$EXPECTED" ]; then
     exit 1
 fi
 
-# Verify `jbocc run <script-output>` invokes --run on files (with jbo_deps)
+# Verify `jbo run <script-output>` invokes --run on files (with jbo_deps)
 mkdir -p "$TMPDIR_TEST/pkg"
 cat > "$TMPDIR_TEST/pkg/lib.jbo" <<'EOF'
 lib_val = 40.
@@ -125,9 +125,9 @@ cat > "$TMPDIR_TEST/pkg/jbo.package.json" <<'EOF'
 }
 EOF
 
-RUN_OUT=$("$JBOCC" run run-me --manifest "$TMPDIR_TEST/pkg/jbo.package.json")
+RUN_OUT=$("$JBO" run run-me --manifest "$TMPDIR_TEST/pkg/jbo.package.json")
 if ! printf '%s\n' "$RUN_OUT" | grep -qx "42"; then
-    echo "FAIL: jbocc run run-me did not output 42"
+    echo "FAIL: jbo run run-me did not output 42"
     printf '%s\n' "$RUN_OUT"
     exit 1
 fi
@@ -145,7 +145,7 @@ ffi_write_ptr(slots, 0, ffi_read_ptr(slots, 9)).
 test_shader_source(slots, 0, 12).
 ffi_free(slots).
 EOF
-SLOTS_OUT=$("$JBOCC" --run "$TMPDIR_TEST/slots.jbo")
+SLOTS_OUT=$("$JBO" --run "$TMPDIR_TEST/slots.jbo")
 if [ "$SLOTS_OUT" != "1
 1
 1
@@ -174,15 +174,15 @@ cat > "$TMPDIR_TEST/pkg/single.package.json" <<'EOF'
 }
 EOF
 
-SOLO_OUT=$("$JBOCC" run solo --manifest "$TMPDIR_TEST/pkg/single.package.json")
+SOLO_OUT=$("$JBO" run solo --manifest "$TMPDIR_TEST/pkg/single.package.json")
 if ! printf '%s\n' "$SOLO_OUT" | grep -qx "single script ok."; then
-    echo "FAIL: jbocc run solo did not output expected line"
+    echo "FAIL: jbo run solo did not output expected line"
     printf '%s\n' "$SOLO_OUT"
     exit 1
 fi
 
 # Verify string escape unescaping (cusku "a\nb")
-ESC_OUT=$(printf 'cusku "a\\nb".\n' | "$JBOCC" --run -)
+ESC_OUT=$(printf 'cusku "a\\nb".\n' | "$JBO" --run -)
 ESC_EXPECTED="a
 b"
 if [ "$ESC_OUT" != "$ESC_EXPECTED" ]; then
@@ -200,7 +200,7 @@ cabna i < 100005 gasnu
 fanmo cabna.
 i.
 EOF
-LOOP_OUT=$("$JBOCC" --run "$TMPDIR_TEST/loop_nolimit.jbo")
+LOOP_OUT=$("$JBO" --run "$TMPDIR_TEST/loop_nolimit.jbo")
 if [ "$LOOP_OUT" != "100005" ]; then
     echo "FAIL: FFI loop limit check expected 100005, got '$LOOP_OUT'"
     exit 1
@@ -260,16 +260,16 @@ ffi_free(buf).
 EOF_APP
 awk 'BEGIN {for (i=0;i<320;i++) print "len = test_strlen(\"literal" i "\")."}' >> "$TMPDIR_TEST/app.jbo"
 echo 'len.' >> "$TMPDIR_TEST/app.jbo"
-JBO_PACKAGE_PATH="$TMPDIR_TEST" "$JBOCC" --run "$TMPDIR_TEST/app.jbo" > "$TMPDIR_TEST/result"
+JBO_PACKAGE_PATH="$TMPDIR_TEST" "$JBO" --run "$TMPDIR_TEST/app.jbo" > "$TMPDIR_TEST/result"
 printf '%s\n' 42 1 1 65 2 2 955 4 -2.5 0 1 3 255 0 128 0 10 > "$TMPDIR_TEST/expected"
 diff -u "$TMPDIR_TEST/expected" "$TMPDIR_TEST/result"
 for invalid in 'ffi_write_u8(buf,0,256)' 'ffi_read_u8(buf,-1)' 'ffi_read_u8(null,0)'; do
-    if "$JBOCC" --run --eval "buf = ffi_alloc(4). $invalid." >/dev/null 2>&1; then
+    if "$JBO" --run --eval "buf = ffi_alloc(4). $invalid." >/dev/null 2>&1; then
         echo "accepted $invalid" >&2
         exit 1
     fi
 done
-if JBO_PACKAGE_PATH="$TMPDIR_TEST" "$JBOCC" --run --eval 'require example.org/demo/widgets cycle.' 2>"$TMPDIR_TEST/error"; then
+if JBO_PACKAGE_PATH="$TMPDIR_TEST" "$JBO" --run --eval 'require example.org/demo/widgets cycle.' 2>"$TMPDIR_TEST/error"; then
     exit 1
 fi
 grep -q 'cyclic library import' "$TMPDIR_TEST/error"

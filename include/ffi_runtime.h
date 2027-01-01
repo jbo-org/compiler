@@ -8,7 +8,7 @@
 /*
  * Real runtime C FFI (dlopen/dlsym + libffi + C-to-JBO closures).
  * Compiles cleanly even when libffi is absent; calls return a clear error
- * diagnostic when JBOCC_HAS_LIBFFI is not defined.
+ * diagnostic when JBO_HAS_LIBFFI is not defined.
  */
 
 enum {
@@ -34,6 +34,7 @@ typedef JboValue (*JboFfiStaticFn)(size_t nargs, const JboValue *args, void *use
 FfiContext *ffi_ctx_create(void);
 void ffi_ctx_destroy(FfiContext *ctx);
 const char *ffi_last_error(const FfiContext *ctx);
+int ffi_has_library(FfiContext *ctx, const char *alias);
 int ffi_has_libffi(void);
 
 /* Library loading & static registration (Emscripten / embedded hosts) */
@@ -74,7 +75,7 @@ int ffi_call_func(FfiContext *ctx,
                   const JboValue *args,
                   JboValue *out_ret);
 
-/* C-to-JBO callback closures (requires JBOCC_HAS_LIBFFI) */
+/* C-to-JBO callback closures (requires JBO_HAS_LIBFFI) */
 void *ffi_create_callback(FfiContext *ctx,
                           JboValueKind ret_type,
                           size_t nargs,

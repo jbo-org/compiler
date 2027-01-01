@@ -218,6 +218,72 @@ int main(int argc, char **argv) {
         jbo_vm_module_free(mod);
     }
 
+    /* lowering: stura, girzu, inline comments, namespace-qualified calls, && / || */
+    {
+        const char *src =
+            "# struct + namespace test (ticket 0042)\n"
+            "stura .node\n"
+            "  ckaji .id klesi du u32. # comment\n"
+            "  ckaji .kind klesi du u32.\n"
+            "fanmo stura.\n"
+            "girzu .demo.\n"
+            "fancu .is_valid sepi .x du namcu e .lo du namcu jalge namcu gasnu\n"
+            "  ganai (.x >= .lo && .x <= 10) || .x == 42 gi\n"
+            "    xruti 1.\n"
+            "  fanmo ganai.\n"
+            "  xruti 0.\n"
+            "fanmo fancu.\n"
+            "girzu .other.\n"
+            "fancu .is_valid(x, lo) namcu gasnu\n"
+            "  xruti x + lo.\n"
+            "fanmo fancu.\n"
+            "girzu .\n"
+            "xruti .demo .is_valid(5, 1) + .demo .is_valid(42, 1) + "
+            ".demo .is_valid(99, 1) + .other .is_valid(5, 1).\n";
+        JboVmModule *mod = NULL;
+        const char *cerr = jbo_vm_compile(src, &mod);
+        if (cerr) fprintf(stderr, "compile error: %s\n", cerr);
+        CHECK(!cerr && mod);
+        CHECK(jbo_vm_module_program(mod)->nstructs == 1);
+        r = run(jbo_vm_module_program(mod), NULL, NULL, &err);
+        CHECK(!err); CHECK(r.as.i64 == 8);
+        jbo_vm_module_free(mod);
+    }
+
+    /* Modules can declare host-provided FFI without calling it on load. */
+    {
+        const char *import = "bartu_fancu host host_function -> i32.\n";
+        JboVmModule *mod = NULL;
+        FfiContext *ctx = ffi_ctx_create();
+        CHECK(ctx);
+        CHECK(!jbo_vm_compile(import, &mod));
+        CHECK(!jbo_vm_run(jbo_vm_module_program(mod), NULL, ctx, NULL));
+        jbo_vm_module_free(mod);
+        CHECK(!jbo_vm_compile("bartu_fancu host host_function -> i32.\n"
+                              "xruti host_function().\n", &mod));
+        err = jbo_vm_run(jbo_vm_module_program(mod), NULL, ctx, NULL);
+        CHECK(err && strstr(err, "requires library alias 'host'"));
+        jbo_vm_module_free(mod);
+        ffi_ctx_destroy(ctx);
+    }
+
+    /* Larger functions should grow their instruction buffer as needed. */
+    {
+        char src[4096] = "fancu .count() namcu gasnu\nx = 0.\n";
+        size_t len = strlen(src);
+        for (int i = 0; i < 270; ++i) {
+            const char increment[] = "x = x + 1.\n";
+            memcpy(src + len, increment, sizeof increment);
+            len += sizeof increment - 1;
+        }
+        strcpy(src + len, "xruti x.\nfanmo fancu.\nxruti .count().\n");
+        JboVmModule *mod = NULL;
+        CHECK(!jbo_vm_compile(src, &mod) && mod);
+        r = run(jbo_vm_module_program(mod), NULL, NULL, &err);
+        CHECK(!err); CHECK(r.as.i64 == 270);
+        jbo_vm_module_free(mod);
+    }
+
     puts("vm tests passed");
     return 0;
 }

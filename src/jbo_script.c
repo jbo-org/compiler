@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(JBOCC_MCU)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(JBO_MCU)
 #define JBO_SCRIPT_HAS_FORK 1
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -150,7 +150,7 @@ const char *jbo_script_isolation_mode(void) {
     return "os-process (fork)";
 #elif defined(__EMSCRIPTEN__)
     return "web-worker (browser fallback)";
-#elif defined(JBOCC_MCU)
+#elif defined(JBO_MCU)
     return "vm-context (bare-metal fallback)";
 #else
     return "vm-context (in-process fallback)";

@@ -47,7 +47,7 @@ extern int no_loop_limit;
 extern char (*messages)[128];
 int reserve_instruction(void);
 const char *compile_sentence(char *text, size_t line);
-int compile_source(FILE *in, const char *source);
+int compile_source(FILE *in, const char *source, const char *path);
 const char *compile_print(char **words, int n);
 
 int lookup(const char *word, const char **list, int n);

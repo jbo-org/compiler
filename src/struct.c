@@ -201,10 +201,26 @@ static int emit_print(const char *text) {
 static int parse_quoted(const char *val, char *out, size_t cap) {
     size_t len = strlen(val);
     if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
-        size_t n = len - 2;
-        if (memchr(val + 1, '"', n)) return -1; /* no escaping quotes */
-        if (n >= cap) return -1;
-        memcpy(out, val + 1, n);
+        size_t n = 0;
+        for (size_t i = 1; i + 1 < len; ++i) {
+            char ch = val[i];
+            if (ch == '\\') {
+                if (++i + 1 >= len) return -2;
+                switch (val[i]) {
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                case 'b': ch = '\b'; break;
+                case 'f': ch = '\f'; break;
+                case '\\': ch = '\\'; break;
+                case '/': ch = '/'; break;
+                case '"': ch = '"'; break;
+                default: return -2;
+                }
+            }
+            if (n + 1 >= cap) return -1;
+            out[n++] = ch;
+        }
         out[n] = 0;
         return 1;
     }
@@ -815,7 +831,8 @@ static const char *parse_typed_value(const char *raw, size_t depth, int expected
 
     char sbuf[MAX_FIELD_STR];
     int quoted = parse_quoted(vbuf, sbuf, sizeof sbuf);
-    if (quoted < 0) return "string value exceeds 127 characters";
+    if (quoted == -2) return "invalid escape sequence in string";
+    if (quoted == -1) return "string value exceeds 127 characters";
     if (quoted) {
         if (explicit_kind >= 0 && explicit_kind != TY_STR)
             return "type mismatch: cannot cast string to non-string type";
@@ -1303,7 +1320,8 @@ const char *struct_stmt(const char *line, size_t depth) {
                     trim_inplace(vbuf);
                     char sbuf[MAX_FIELD_STR];
                     int quoted = parse_quoted(vbuf, sbuf, sizeof sbuf);
-                    if (quoted < 0) return ".lerfu string exceeds 127 characters";
+                    if (quoted == -2) return "invalid escape sequence in .lerfu string";
+                    if (quoted == -1) return ".lerfu string exceeds 127 characters";
                     if (!quoted) return "type mismatch: .lerfu requires a quoted string";
                     size_t slen = strlen(sbuf);
                     ptr = arena_realloc(ptr, slen, slen < 16 ? 16 : slen);

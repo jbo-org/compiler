@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
 #include <ffi.h>
 #endif
 
@@ -45,7 +45,7 @@ typedef struct {
     size_t size;
     size_t align;
     int used;
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     ffi_type ffi_st;
     ffi_type *ffi_elems[JBO_FFI_MAX_FIELDS + 1];
 #endif
@@ -65,7 +65,7 @@ typedef struct {
     int used;
     JboFfiStaticFn static_fn;
     void *static_user_ctx;
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     ffi_cif cif;
     ffi_type *ffi_args[JBO_FFI_MAX_ARGS];
     int cif_ready;
@@ -81,7 +81,7 @@ typedef struct {
     JboFfiCallbackFn fn;
     void *user_ctx;
     void *code_ptr;
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     ffi_closure *closure;
     ffi_cif cif;
     ffi_type *ffi_args[JBO_FFI_MAX_ARGS];
@@ -127,7 +127,7 @@ static size_t scalar_size(JboValueKind k) {
     }
 }
 
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
 static ffi_type *kind_to_ffi_type(FfiContext *ctx, JboValueKind k, int struct_id) {
     switch (k) {
     case JBO_VAL_VOID:   return &ffi_type_void;
@@ -224,7 +224,7 @@ FfiContext *ffi_ctx_create(void) {
 
 void ffi_ctx_destroy(FfiContext *ctx) {
     if (!ctx) return;
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     for (int i = 0; i < JBO_FFI_MAX_CALLBACKS; ++i) {
         if (ctx->callbacks[i].used && ctx->callbacks[i].closure) {
             ffi_closure_free(ctx->callbacks[i].closure);
@@ -252,7 +252,7 @@ const char *ffi_last_error(const FfiContext *ctx) {
 }
 
 int ffi_has_libffi(void) {
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     return 1;
 #else
     return 0;
@@ -266,6 +266,10 @@ static FfiLib *find_lib(FfiContext *ctx, const char *alias) {
             return &ctx->libs[i];
     }
     return NULL;
+}
+
+int ffi_has_library(FfiContext *ctx, const char *alias) {
+    return find_lib(ctx, alias) != NULL;
 }
 
 int ffi_register_static_lib(FfiContext *ctx, const char *alias) {
@@ -346,7 +350,10 @@ int ffi_load_lib(FfiContext *ctx, const char *alias, const char *path) {
     }
     FfiLib *existing = find_lib(ctx, alias);
     if (existing) {
-        if (existing->is_static) { ctx->last_error[0] = 0; return 1; }
+        if (existing->is_static || !strcmp(existing->path, path)) {
+            ctx->last_error[0] = 0;
+            return 1;
+        }
         ffi_set_error(ctx, "library alias already loaded: %s", alias);
         return 0;
     }
@@ -481,7 +488,7 @@ int ffi_define_struct(FfiContext *ctx, const char *name,
         if (offset % al != 0) offset += al - (offset % al);
         st->field_offsets[i] = offset;
         offset += sz;
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
         st->ffi_elems[i] = kind_to_ffi_type(ctx, field_types[i], -1);
         if (!st->ffi_elems[i]) {
             ffi_set_error(ctx, "unsupported field type in struct '%s'", name);
@@ -492,7 +499,7 @@ int ffi_define_struct(FfiContext *ctx, const char *name,
     if (offset % max_align != 0) offset += max_align - (offset % max_align);
     st->size = offset;
     st->align = max_align;
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     st->ffi_elems[nfields] = NULL;
     st->ffi_st.size = 0;
     st->ffi_st.alignment = 0;
@@ -550,6 +557,19 @@ int ffi_bind_func(FfiContext *ctx,
             break;
         }
     }
+    if (fn && !strcmp(fn->lib_alias, lib_alias) && !strcmp(fn->sym_name, sym_name) &&
+        fn->sym == sym && fn->static_user_ctx == (sf ? sf->user_ctx : NULL) &&
+        fn->ret_type == ret_type && fn->ret_struct_id == ret_struct_id &&
+        fn->nargs == nargs && fn->is_variadic == is_variadic) {
+        size_t i = 0;
+        while (i < nargs && fn->arg_types[i] == arg_types[i] &&
+               fn->arg_struct_ids[i] == (arg_struct_ids ? arg_struct_ids[i] : -1))
+            ++i;
+        if (i == nargs) {
+            ctx->last_error[0] = 0;
+            return 1;
+        }
+    }
     if (!fn) {
         for (int i = 0; i < JBO_FFI_MAX_FUNCS; ++i) {
             if (!ctx->funcs[i].used) { fn = &ctx->funcs[i]; break; }
@@ -574,7 +594,7 @@ int ffi_bind_func(FfiContext *ctx,
         fn->arg_types[i] = arg_types[i];
         fn->arg_struct_ids[i] = arg_struct_ids ? arg_struct_ids[i] : -1;
     }
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
     if (!sf && !is_variadic) {
         ffi_type *rt = kind_to_ffi_type(ctx, ret_type, ret_struct_id);
         if (!rt) {
@@ -650,11 +670,11 @@ int ffi_call_func(FfiContext *ctx,
         ctx->last_error[0] = 0;
         return 1;
     }
-#ifndef JBOCC_HAS_LIBFFI
+#ifndef JBO_HAS_LIBFFI
     (void)nargs;
     (void)args;
     (void)out_ret;
-    ffi_set_error(ctx, "jbocc was built without libffi support; install libffi-dev and rebuild to call '%s'", alias);
+    ffi_set_error(ctx, "jbo was built without libffi support; install libffi-dev and rebuild to call '%s'", alias);
     return 0;
 #else
     if ((!fn->is_variadic && nargs != fn->nargs) || (fn->is_variadic && nargs < fn->nargs) || nargs > JBO_FFI_MAX_ARGS) {
@@ -787,9 +807,9 @@ void *ffi_create_callback(FfiContext *ctx,
         ffi_set_error(ctx, "invalid callback specification");
         return NULL;
     }
-#ifndef JBOCC_HAS_LIBFFI
+#ifndef JBO_HAS_LIBFFI
     (void)ret_type; (void)arg_types; (void)user_ctx; (void)out_cb_id;
-    ffi_set_error(ctx, "jbocc was built without libffi support; callbacks require libffi-dev");
+    ffi_set_error(ctx, "jbo was built without libffi support; callbacks require libffi-dev");
     return NULL;
 #else
     FfiCallback *slot = NULL;
@@ -846,7 +866,7 @@ int ffi_free_callback(FfiContext *ctx, int cb_id) {
     if (!ctx || cb_id <= 0) return 0;
     for (int i = 0; i < JBO_FFI_MAX_CALLBACKS; ++i) {
         if (ctx->callbacks[i].used && ctx->callbacks[i].id == cb_id) {
-#ifdef JBOCC_HAS_LIBFFI
+#ifdef JBO_HAS_LIBFFI
             if (ctx->callbacks[i].closure)
                 ffi_closure_free(ctx->callbacks[i].closure);
 #endif

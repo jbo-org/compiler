@@ -142,22 +142,22 @@ static int build(enum Stage stage, const char *target, const char *input,
     int bare = !strcmp(target, "linux-x64") || !strcmp(target, "linux-riscv") || !strcmp(target, "sensecap-m4-square");
     const char *driver = NULL;
     if (s3) {
-        driver = getenv("JBOCC_XTENSA_CC");
+        driver = getenv("JBO_XTENSA_CC");
         if (!driver || !*driver) driver = "xtensa-esp32s3-elf-gcc";
     } else if (esp32_orig) {
-        driver = getenv("JBOCC_XTENSA_ESP32_CC");
+        driver = getenv("JBO_XTENSA_ESP32_CC");
         if (!driver || !*driver) driver = "xtensa-esp32-elf-gcc";
     } else if (esp8266) {
-        driver = getenv("JBOCC_XTENSA_LX106_CC");
+        driver = getenv("JBO_XTENSA_LX106_CC");
         if (!driver || !*driver) driver = "xtensa-lx106-elf-gcc";
     } else if (avr) {
-        driver = getenv("JBOCC_AVR_CC");
+        driver = getenv("JBO_AVR_CC");
         if (!driver || !*driver) driver = "avr-gcc";
     } else if (arm_mcu || zynq) {
-        driver = getenv("JBOCC_ARM_CC");
+        driver = getenv("JBO_ARM_CC");
         if (!driver || !*driver) driver = "arm-none-eabi-gcc";
     } else {
-        driver = getenv(cross ? "JBOCC_CLANG" : "JBOCC_CC");
+        driver = getenv(cross ? "JBO_CLANG" : "JBO_CC");
         if (!driver || !*driver) driver = cross || strncmp(target,"linux-",6) ? "clang" : "cc";
     }
     const char *args[24] = {driver};
@@ -254,7 +254,7 @@ static int firmware(const char *target, const char *input, const char *output, i
         return 1;
     }
 #else
-    char elf[] = "/tmp/jbocc-elf-XXXXXX";
+    char elf[] = "/tmp/jbo-elf-XXXXXX";
     int fd = mkstemp(elf);
     if (fd < 0) { perror("temporary ELF"); return 1; }
     close(fd);
@@ -280,7 +280,7 @@ static int firmware(const char *target, const char *input, const char *output, i
                            : "4MB";
     int result = build(LINK,target,input,elf,object_input);
     if (!result) {
-        const char *tool = getenv("JBOCC_ESPTOOL");
+        const char *tool = getenv("JBO_ESPTOOL");
         if (!tool || !*tool) tool = "esptool";
         const char *args[] = {tool, "--chip", chip, "elf2image",
             "--flash-mode", "dio", "--flash-freq", "40m", "--flash-size", flash_size,

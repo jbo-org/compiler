@@ -15,7 +15,7 @@ enum {
     MAX_HANDLERS = 128,
     MAX_HANDLER_LINES = 512,
     MAX_EMIT_DEPTH = 16,
-#ifdef JBOCC_MCU
+#ifdef JBO_MCU
     MAX_EVENT_QUEUE = 16
 #else
     MAX_EVENT_QUEUE = 64

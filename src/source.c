@@ -26,16 +26,17 @@ static int word(const char *s, const char *key) {
     return !strncmp(s,key,len) && (!s[len] || isspace((unsigned char)s[len]) || s[len] == '.');
 }
 
-static int submit(char *sentence, size_t n, size_t start) {
+static int submit(char *sentence, size_t n, size_t start, const char *path) {
     if (!n) return 0;
     sentence[n] = 0;
     const char *error = compile_sentence(sentence,start);
     if (!error) return 0;
-    fprintf(stderr,"line %zu: %s\n",start,error);
+    if (path) fprintf(stderr, "%s:%zu: %s\n", path, start, error);
+    else fprintf(stderr,"line %zu: %s\n",start,error);
     return 1;
 }
 
-static int scan(const char *s, int delimited) {
+static int scan(const char *s, int delimited, const char *path) {
     char sentence[1025];
     size_t n = 0, line = 1, start = 1;
     int space = 0, in_dquote = 0;
@@ -62,7 +63,7 @@ static int scan(const char *s, int delimited) {
             continue;
         }
         if (stop(s,i) || (s[i] == '\n' && !delimited)) {
-            if (submit(sentence,n,start)) return 1;
+            if (submit(sentence,n,start,path)) return 1;
             n = 0;
             space = 0;
             if (s[i] == '\n') ++line;
@@ -81,72 +82,72 @@ static int scan(const char *s, int delimited) {
                 ++j;
             }
             if ((in_function() || !n) && word(s+j,"fancu")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo fancu";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+4;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"ganai")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo ganai";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+4;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"cabna")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo cabna";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+4;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"ro")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo ro";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+1;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"gasnu")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo gasnu";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+4;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"pamei")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo pamei";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+4;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"stura")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo stura";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+4;
                 line += extra;
                 n = space = 0;
                 continue;
             }
             if (word(s+j,"ca")) {
-                if (submit(sentence,n,start)) return 1;
+                if (submit(sentence,n,start,path)) return 1;
                 char end[] = "fanmo ca";
-                if (submit(end,sizeof end-1,line)) return 1;
+                if (submit(end,sizeof end-1,line,path)) return 1;
                 i = j+1;
                 line += extra;
                 n = space = 0;
@@ -158,7 +159,7 @@ static int scan(const char *s, int delimited) {
             while (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') ++j;
             if (s[j] != '.') {
                 char kw[] = "gasnu";
-                if (submit(kw,sizeof kw-1,start)) return 1;
+                if (submit(kw,sizeof kw-1,start,path)) return 1;
                 i += 4;
                 n = space = 0;
                 continue;
@@ -169,7 +170,7 @@ static int scan(const char *s, int delimited) {
              (n >= 3 && (!memcmp(sentence,"ro ",3) || !memcmp(sentence,"ca ",3)))) && word(s+i,"gasnu")) {
             if (n + 6 >= sizeof sentence) goto too_long;
             memcpy(sentence+n," gasnu",6);
-            if (submit(sentence,n+6,start)) return 1;
+            if (submit(sentence,n+6,start,path)) return 1;
             i += 4;
             n = space = 0;
             continue;
@@ -178,7 +179,7 @@ static int scan(const char *s, int delimited) {
             !memcmp(sentence,"ganai ",6) && word(s+i,"gi")) {
             if (n + 3 >= sizeof sentence) goto too_long;
             memcpy(sentence+n," gi",3);
-            if (submit(sentence,n+3,start)) return 1;
+            if (submit(sentence,n+3,start,path)) return 1;
             i += 1;
             n = space = 0;
             continue;
@@ -188,15 +189,16 @@ static int scan(const char *s, int delimited) {
         space = 0;
         sentence[n++] = s[i];
     }
-    return submit(sentence,n,start);
+    return submit(sentence,n,start,path);
 too_long:
-    fprintf(stderr,"line %zu: sentence exceeds 1024 bytes\n",start);
+    if (path) fprintf(stderr, "%s:%zu: sentence exceeds 1024 bytes\n", path, start);
+    else fprintf(stderr,"line %zu: sentence exceeds 1024 bytes\n",start);
     return 1;
 }
 
 /* File, stdin and --eval share one scanner. Preserve line-oriented sources
    when no explicit full stops occur outside comments. */
-int compile_source(FILE *in, const char *source) {
+int compile_source(FILE *in, const char *source, const char *path) {
     size_t used = 0, cap = 4096;
     char *text = malloc(cap);
     int comment = 0, delimited = 0, in_dquote = 0;
@@ -268,7 +270,7 @@ int compile_source(FILE *in, const char *source) {
         if (text[i] == '"') { in_dquote = !in_dquote; continue; }
         if (!in_dquote && stop(text,i)) { delimited = 1; break; }
     }
-    int result = scan(text,delimited);
+    int result = scan(text,delimited,path);
     free(text);
     return result;
 }
