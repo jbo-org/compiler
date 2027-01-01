@@ -16,7 +16,7 @@ enum {
     LORA_SPI, LORA_INIT, LORA_TX,
     SERVO_SET, MOTOR_SET
 };
-enum { MA = 5, MAX_CODE = 4096 };
+enum { MA = 5, MAX_CODE = 16384 };
 typedef struct { int op, verb, x, y; } Instruction;
 typedef struct {
     int configured, initialized, freq_mhz;

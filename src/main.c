@@ -1,6 +1,7 @@
 #include "argparse.h"
 #include <ctype.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -73,7 +74,7 @@ static int listing;
 static size_t opening[64], depth;
 static size_t if_line[64], if_depth;
 static unsigned char if_active[64];
-enum { MAX_WHILE_DEPTH = 16, MAX_WHILE_BODY = 4096, MAX_WHILE_ITERS = 100000 };
+enum { MAX_WHILE_DEPTH = 16, MAX_WHILE_BODY = 8192, MAX_WHILE_ITERS = 100000 };
 int no_loop_limit;
 typedef struct {
     size_t start_line;
@@ -699,7 +700,16 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "init"))     return jbo_pkg_cmd_init(target_name ? target_name : ".");
         if (!strcmp(argv[1], "validate")) return jbo_pkg_cmd_validate(manifest_path);
         if (!strcmp(argv[1], "fetch"))    return jbo_pkg_cmd_fetch(manifest_path);
-        if (!strcmp(argv[1], "build"))    return jbo_pkg_cmd_build(manifest_path, target_name, allow_shell, argv[0]);
+        if (!strcmp(argv[1], "build")) {
+            char dir_manifest[1024];
+            struct stat st_b;
+            if (target_name && stat(target_name, &st_b) == 0 && S_ISDIR(st_b.st_mode)) {
+                snprintf(dir_manifest, sizeof dir_manifest, "%s/jbo.package.json", target_name);
+                manifest_path = dir_manifest;
+                target_name = NULL;
+            }
+            return jbo_pkg_cmd_build(manifest_path, target_name, allow_shell, argv[0]);
+        }
         if (!strcmp(argv[1], "run"))      return jbo_pkg_cmd_run(manifest_path, target_name, allow_shell, argv[0]);
     }
     int run = 0, object = 0, asm_mode = 0, list_targets = 0, bind_c = 0;

@@ -932,10 +932,39 @@ static int run_output(const JboPkgManifest *m, const JboPkgOutput *o,
     else
         snprintf(out_file, sizeof out_file, "%s/%s", out_dir, o->name);
 
-    char cmd[2048];
+    char cmd[4096];
     if (o->type == JBO_OUT_LIBRARY) {
         snprintf(cmd, sizeof cmd, "\"%s\" -c \"%s/%s\" -o \"%s\"",
                  exe, m->root_dir, o->sources[0], out_file);
+    } else if (o->nsources > 1) {
+        char bundle[768];
+        snprintf(bundle, sizeof bundle, "%s/%s.jbo", out_dir, o->name);
+        FILE *bf = fopen(bundle, "wb");
+        if (!bf) {
+            fprintf(stderr, "Error: cannot create %s\n", bundle);
+            return 1;
+        }
+        char spath[1024];
+        char chunk[4096];
+        for (size_t i = 0; i < o->nsources; ++i) {
+            snprintf(spath, sizeof spath, "%s/%s", m->root_dir, o->sources[i]);
+            FILE *sf = fopen(spath, "rb");
+            if (!sf) {
+                fclose(bf);
+                fprintf(stderr, "Error: cannot read source %s\n", spath);
+                return 1;
+            }
+            size_t n;
+            while ((n = fread(chunk, 1, sizeof chunk, sf)) > 0)
+                fwrite(chunk, 1, n, bf);
+            fputc('\n', bf);
+            fclose(sf);
+        }
+        fclose(bf);
+        int pos = snprintf(cmd, sizeof cmd, "\"%s\" --ffi-shared \"%s\" -o \"%s\"",
+                           exe, bundle, out_file);
+        for (size_t i = 0; i < o->nc_libs && (size_t)pos < sizeof cmd; ++i)
+            pos += snprintf(cmd + pos, sizeof cmd - (size_t)pos, " -l%s", o->c_libs[i]);
     } else {
         int pos = snprintf(cmd, sizeof cmd, "\"%s\" \"%s/%s\" -o \"%s\"",
                            exe, m->root_dir, o->sources[0], out_file);

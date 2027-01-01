@@ -332,3 +332,14 @@ The `stdlib/` directory stages 16 standard library packages (`base64`, `bytes`,
 `css`, `csv`, `html`, `http`, `io`, `json`, `net`, `serialization`, `signals`,
 `socket`, `tls`, `unix`, `xml`, `yaml`), each with a `jbo.package.json`
 manifest.
+
+## Building a JBO project (`jbo build`)
+
+`jbo build` accepts a project directory directly (resolving `<dir>/jbo.package.json`).
+Multi-source `program` outputs are bundled into `.jbo-build/<name>.jbo` and compiled
+with `--ffi-shared`:
+
+```sh
+jbo build /path/to/project
+jbo build --manifest /path/to/project/jbo.package.json <target>
+```
